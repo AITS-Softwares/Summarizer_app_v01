@@ -56,12 +56,17 @@ public sealed class DocumentTextExtractor(ILogger<DocumentTextExtractor> logger)
     {
         using var document = PdfDocument.Open(path);
         var builder = new StringBuilder();
+        var hasImageOnlyPage = false;
 
         foreach (var page in document.GetPages())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var pageText = ContentOrderTextExtractor.GetText(page);
-            if (string.IsNullOrWhiteSpace(pageText)) continue;
+            if (string.IsNullOrWhiteSpace(pageText))
+            {
+                if (page.GetImages().Any()) hasImageOnlyPage = true;
+                continue;
+            }
 
             builder.AppendLine($"--- Page {page.Number} ---");
             builder.AppendLine(pageText.Trim());
@@ -73,10 +78,13 @@ public sealed class DocumentTextExtractor(ILogger<DocumentTextExtractor> logger)
             }
         }
 
-        if (builder.Length == 0)
+        if (builder.Length == 0 || hasImageOnlyPage)
         {
             return new DocumentExtractionResult(null, "ocr-required");
         }
+
+        if (builder.Length >= MaximumExtractedCharacters)
+            return new DocumentExtractionResult(null, "too-large");
 
         var text = builder.Length > MaximumExtractedCharacters
             ? builder.ToString(0, MaximumExtractedCharacters)

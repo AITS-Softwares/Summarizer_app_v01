@@ -184,7 +184,7 @@ public sealed class VisionScreeningExtractor(
         var images = bolPages.Select(page => page.Image).ToArray();
         var pageNumbers = bolPages.Select(page => page.PageNumber).ToArray();
         var values = new List<VisionRowValue>();
-        foreach (var rowBatch in templateRows.Chunk(5))
+        foreach (var rowBatch in templateRows.Chunk(15))
         {
             var result = await aiProviderService.AnalyzeImagesAsync(
                 settings,
@@ -250,13 +250,18 @@ public sealed class VisionScreeningExtractor(
         var totalBytes = 0;
         foreach (var source in sources)
         {
+            int pageCount;
             using (var document = PdfDocument.Open(source.StoragePath))
             {
+                pageCount = document.NumberOfPages;
                 if (document.NumberOfPages > MaximumPages)
                     return ([], $"{source.Name} has {document.NumberOfPages} pages. Scanned BOL extraction currently supports up to {MaximumPages} pages per PDF.");
             }
 
-            foreach (var page in await RenderPdfPagesAsync(source, cancellationToken))
+            var renderedPages = await RenderPdfPagesAsync(source, cancellationToken);
+            if (renderedPages.Count != pageCount || !renderedPages.Select(page => page.PageNumber).Order().SequenceEqual(Enumerable.Range(1, pageCount)))
+                return ([], $"{source.Name} could not be rendered completely. Install Poppler and retry; no partial result was saved.");
+            foreach (var page in renderedPages)
             {
                 if (images.Count >= MaximumPages || totalBytes + page.Bytes.Length > MaximumImageBytes)
                     return ([], $"{source.Name} exceeds the scanned-image processing limit. Reduce its resolution or split the PDF, then retry.");
@@ -363,7 +368,7 @@ public sealed class VisionScreeningExtractor(
             "Rules:",
             "- List BOLs in page order, with no overlapping pages.",
             "- A continuation page belongs to the BOL before it.",
-            "- Leave out pages that are not part of any BOL, such as cover sheets.",
+            "- Account for every page without gaps. Attach cover or separator pages to the nearest BOL; do not extract data from unrelated pages.",
             "- If there is only one BOL, return a single entry."
         ]);
 
@@ -447,7 +452,8 @@ public sealed class VisionScreeningExtractor(
                 .Select(bol => new BolRange(bol.StartPage, Math.Min(bol.EndPage, pageCount)))
                 .OrderBy(range => range.StartPage)
                 .ToArray() ?? [];
-            return ranges.Zip(ranges.Skip(1), (current, next) => current.EndPage >= next.StartPage).Any(overlaps => overlaps) ? [] : ranges;
+            if (ranges.Length == 0 || ranges[0].StartPage != 1 || ranges[^1].EndPage != pageCount) return [];
+            return ranges.Zip(ranges.Skip(1), (current, next) => current.EndPage + 1 != next.StartPage).Any(gap => gap) ? [] : ranges;
         }
         catch (JsonException)
         {

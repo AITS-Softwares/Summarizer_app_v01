@@ -68,30 +68,56 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
             .Where(item => Path.GetExtension(item.file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
             .Select(item => item.index)
             .ToHashSet();
-        var suggestions = processor.SuggestRows(templateRows, sources.Where(source => !pdfSourceIndexes.Contains(source.Index)).ToArray()).ToList();
+        var suggestions = processor.SuggestRows(templateRows, sources.Where(source => !pdfSourceIndexes.Contains(source.Index) && source.Status == "ready").ToArray()).ToList();
         string? message = null;
+        foreach (var source in sources.Where(source => source.Status is "unsupported" or "failed"))
+            message = string.Join(" ", new[] { message, $"{source.Name}: extraction status is {source.Status}; this file was not fully processed." }.Where(value => !string.IsNullOrWhiteSpace(value)));
         var settings = await db.ProviderSettings.SingleAsync(x => x.Id == 1, token);
+        // Reuse successful PDF results only within this run, where the template and settings are identical.
+        var pdfResults = new Dictionary<string, IReadOnlyCollection<SuggestedScreeningRow>>(StringComparer.OrdinalIgnoreCase);
+        if (settings.ScreeningProviderMode != "azure")
+            foreach (var source in sources.Where(source => source.Status == "too-large"))
+                message = string.Join(" ", new[] { message, $"{source.Name}: searchable text exceeds the processing limit; this file was not processed." }.Where(value => !string.IsNullOrWhiteSpace(value)));
         if (settings.ScreeningProviderMode == "azure")
         {
             foreach (var source in pdfSources)
             {
+                var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
+                if (pdfResults.TryGetValue(hash, out var cached))
+                {
+                    suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
+                    continue;
+                }
                 var result = await azureDocumentIntelligenceService.ExtractScreeningAsync(source.StoragePath, source.Index, source.Name, templateRows, settings, token);
                 suggestions.AddRange(result.Suggestions);
-                if (result.ConfigurationMessage is not null) message ??= result.ConfigurationMessage;
+                if (result.ConfigurationMessage is null) pdfResults[hash] = result.Suggestions;
+                if (result.ConfigurationMessage is not null) message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }
         }
         else
         {
             foreach (var source in sources.Where(source => pdfSourceIndexes.Contains(source.Index) && source.Status == "ready"))
             {
+                var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
+                if (pdfResults.TryGetValue(hash, out var cached))
+                {
+                    suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
+                    continue;
+                }
                 var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, token);
-                if (result.ConfigurationMessage is null) suggestions.AddRange(result.Suggestions);
-                else message ??= result.ConfigurationMessage;
+                if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); pdfResults[hash] = result.Suggestions; }
+                else message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }
             foreach (var source in scanned)
             {
+                var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
+                if (pdfResults.TryGetValue(hash, out var cached))
+                {
+                    suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
+                    continue;
+                }
                 var result = await visionExtractor.ExtractAsync(templateRows, source, settings, token);
-                if (result.ConfigurationMessage is null) { suggestions.RemoveAll(x => x.SourceFileIndex == source.Index); suggestions.AddRange(result.Suggestions); } else message ??= result.ConfigurationMessage;
+                if (result.ConfigurationMessage is null) { suggestions.RemoveAll(x => x.SourceFileIndex == source.Index); suggestions.AddRange(result.Suggestions); pdfResults[hash] = result.Suggestions; } else message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }
         }
         run.SourceFilesJson = JsonSerializer.Serialize(sourceNames);
@@ -127,7 +153,7 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
     public async Task<ActionResult> Export(Guid id, CancellationToken token)
     {
         var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).SingleOrDefaultAsync(x => x.Id == id, token); if (run is null) return NotFound();
-        var output = processor.ExportCompletedTemplate(run.Template, run.Rows.ToArray(), StoragePath("screening/exports")); run.OutputPath = output; run.Status = "completed"; run.UpdatedAtUtc = DateTime.UtcNow;
+        var output = processor.ExportCompletedTemplate(run.Template, run.Rows.ToArray(), StoragePath("screening/exports")); run.OutputPath = output; run.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(token); await audit.RecordAsync("screening.run.downloaded", targetType: "screening-run", targetId: run.Id.ToString(), detail: run.Template.Name, cancellationToken: token); return PhysicalFile(output, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"{run.Template.Name}-completed.xlsx");
     }
     private string StoragePath(string folder) => Path.GetFullPath(Path.Combine(config["Storage:FilesPath"] ?? "../../storage/files", folder), environment.ContentRootPath);

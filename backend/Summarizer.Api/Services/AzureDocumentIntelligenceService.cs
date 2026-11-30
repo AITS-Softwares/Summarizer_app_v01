@@ -42,24 +42,27 @@ public sealed class AzureDocumentIntelligenceService(
 
             var headings = templateRows.OrderBy(x => x.RowNumber).ToArray();
             var aliases = headings.Select((row, index) => (row, alias: $"Field{index + 1:00} {row.Heading}")).ToArray();
-            var queryFields = string.Join(",", aliases.Select(x => x.alias));
             var all = new List<SuggestedScreeningRow>();
             foreach (var segment in bolSegments)
             {
                 var pageNumbers = segment.PageNumbers;
                 var bolIndex = segment.BolIndex;
                 var pages = string.Join(",", pageNumbers);
-                var modelUrl = $"{NormalizeEndpoint(settings.AzureDocumentIntelligenceEndpoint)}/documentintelligence/documentModels/{Uri.EscapeDataString(settings.AzureDocumentIntelligenceModel)}:analyze?api-version={ApiVersion}&pages={Uri.EscapeDataString(pages)}&features=queryFields&queryFields={Uri.EscapeDataString(queryFields)}";
-                using var extracted = await SubmitFileAsync(client, modelUrl, filePath, cancellationToken);
-                if (extracted is null) return new AzureScreeningOutcome([], $"Azure could not extract the requested fields for BOL {bolIndex}. Check the configured model and query-field support.");
-                var fieldMap = ReadQueryFields(extracted.RootElement);
-                foreach (var (row, alias) in aliases)
+                foreach (var batch in aliases.Chunk(20))
                 {
-                    fieldMap.TryGetValue(alias, out var value);
-                    value = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-                    var type = value is null ? null : InferEntityType(row.Heading);
-                    IReadOnlyDictionary<string, string>? fields = value is null ? null : new Dictionary<string, string> { ["Name*"] = value, ["Entity Type*"] = type ?? string.Empty };
-                    all.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, value, type, sourceName, pageNumbers[0], value is null ? 0m : 0.8m, value is null ? "not-found" : "needs-review", fields, bolIndex));
+                    var queryFields = string.Join(",", batch.Select(x => x.alias));
+                    var modelUrl = $"{NormalizeEndpoint(settings.AzureDocumentIntelligenceEndpoint)}/documentintelligence/documentModels/{Uri.EscapeDataString(settings.AzureDocumentIntelligenceModel)}:analyze?api-version={ApiVersion}&pages={Uri.EscapeDataString(pages)}&features=queryFields&queryFields={Uri.EscapeDataString(queryFields)}";
+                    using var extracted = await SubmitFileAsync(client, modelUrl, filePath, cancellationToken);
+                    if (extracted is null) return new AzureScreeningOutcome([], $"Azure could not extract the requested fields for BOL {bolIndex}. Check the configured model and query-field support.");
+                    var fieldMap = ReadQueryFields(extracted.RootElement);
+                    foreach (var (row, alias) in batch)
+                    {
+                        fieldMap.TryGetValue(alias, out var value);
+                        value = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                        var type = value is null ? null : InferEntityType(row.Heading);
+                        IReadOnlyDictionary<string, string>? fields = value is null ? null : new Dictionary<string, string> { ["Name*"] = value, ["Entity Type*"] = type ?? string.Empty };
+                        all.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, value, type, sourceName, pageNumbers.Count == 1 ? pageNumbers[0] : null, value is null ? 0m : 0.8m, value is null ? "not-found" : "needs-review", fields, bolIndex));
+                    }
                 }
             }
             if (all.Count == 0) return new AzureScreeningOutcome([], "Azure Layout found no BOL pages to process.");
