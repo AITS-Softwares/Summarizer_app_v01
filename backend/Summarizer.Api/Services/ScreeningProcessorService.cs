@@ -41,10 +41,10 @@ public sealed class ScreeningProcessorService
         return sources.SelectMany(source => templateRows.Select(row => SuggestRow(row, source))).ToArray();
     }
 
-    public string ExportCompletedTemplate(ScreeningTemplate template, IReadOnlyCollection<ScreeningRow> rows, string outputDirectory)
+    public string ExportCompletedTemplate(ScreeningTemplate template, IReadOnlyCollection<ScreeningRow> rows, string outputDirectory, string templateFilePath)
     {
         Directory.CreateDirectory(outputDirectory);
-        using var workbook = new XLWorkbook(template.StoragePath);
+        using var workbook = new XLWorkbook(templateFilePath);
         var sheet = workbook.Worksheet(template.WorksheetName);
         var headingColumn = FindColumn(sheet, template.HeaderRowNumber, "heading");
 

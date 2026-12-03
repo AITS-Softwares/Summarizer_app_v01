@@ -24,7 +24,7 @@ type SettingsPageProps = {
   setApiKey: (value: string) => void
   setAzureOcrKey: (value: string) => void
   onSave: (event: FormEvent) => void
-  onTest: () => void
+  onTest: (mode: ProviderMode) => void
   onTestOcr: () => void
   onBack: () => void
 }
@@ -60,13 +60,13 @@ export function SettingsPage({
             <div><h2 className="text-xl font-bold">Processing configuration</h2><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Administrator-only connection, credential, and model settings. Credentials are encrypted before storage.</p></div>
           </div>
           <section className="mb-7 border-b border-[#eee3d1] pb-6">
-            <div><h3 className="text-base font-bold">Case Processing extraction</h3><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Choose which service extracts the fixed headings from uploaded PDFs. Azure mode uses Azure Document Intelligence only; it does not call the hosted or local AI model. This choice is independent of the general AI provider below.</p></div>
+            <div><h3 className="text-base font-bold">Case Processing extraction</h3><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Choose which service extracts the fixed headings from uploaded PDFs. Azure mode uses Azure Document Intelligence only; it does not call the hosted or local AI model.</p></div>
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
               {([
                 ['api', 'Hosted AI', 'Uses the configured hosted model'],
                 ['local', 'Local AI', 'Uses the configured Ollama model'],
                 ['azure', 'Azure Document Intelligence', 'OCR and field extraction in Azure'],
-              ] as const).map(([mode, title, detail]) => <button type="button" key={mode} className={`provider-card ${settings.screeningProviderMode === mode ? 'provider-card-active' : ''}`} onClick={() => setSettings({ ...settings, screeningProviderMode: mode })}>
+              ] as const).map(([mode, title, detail]) => <button type="button" key={mode} className={`provider-card ${settings.screeningProviderMode === mode ? 'provider-card-active' : ''}`} onClick={() => setSettings({ ...settings, screeningProviderMode: mode, ...(mode === 'azure' ? {} : { providerMode: mode }) })}>
                 {mode === 'local' ? <HardDrive size={20} /> : <Cloud size={20} />}
                 <div className="text-left"><div className="text-sm font-bold">{title}</div><div className="mt-1 text-[10px] text-[#917e62]">{detail}</div></div>
               </button>)}
@@ -78,16 +78,7 @@ export function SettingsPage({
               <button type="button" className="secondary-button" disabled={isTestingProvider || isLoading} onClick={onTestOcr}>{isTestingProvider ? <LoaderCircle size={14} className="animate-spin" /> : <RefreshCw size={14} />}Test Azure connection</button>
             </div>}
           </section>
-          <div className="mb-2"><h3 className="text-base font-bold">General AI provider</h3><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Used for chat and other general analysis features, and when Hosted AI or Local AI is selected above for Case Processing.</p></div>
-          <div className="mb-6 grid grid-cols-2 gap-3">
-            {(['api', 'local'] as ProviderMode[]).map((mode) => (
-              <button type="button" key={mode} className={`provider-card ${settings.providerMode === mode ? 'provider-card-active' : ''}`} onClick={() => setSettings({ ...settings, providerMode: mode })}>
-                {mode === 'api' ? <Cloud size={20} /> : <HardDrive size={20} />}
-                <div className="text-left"><div className="text-sm font-bold">{mode === 'api' ? 'Hosted AI connection' : 'Local AI connection'}</div><div className="mt-1 text-[10px] text-[#917e62]">{mode === 'api' ? 'Configured external AI endpoint' : 'Ollama service on this computer'}</div></div>
-              </button>
-            ))}
-          </div>
-          {settings.providerMode === 'api' ? (
+          {settings.screeningProviderMode === 'api' ? (
             <div className="space-y-5">
               <div>
                 <div className="mb-2 flex items-end justify-between">
@@ -154,7 +145,7 @@ export function SettingsPage({
                 </div>
               )}
             </div>
-          ) : (
+          ) : settings.screeningProviderMode === 'local' ? (
             <div className="space-y-5">
               <div className="rounded-xl border border-[#ead8bb] bg-[#fff8eb] p-3 text-[10px] leading-5 text-[#806541]">
                 Local mode requires Ollama running on this computer. Pick a smaller model when RAM or GPU memory is limited.
@@ -181,14 +172,14 @@ export function SettingsPage({
                 <p className="field-help">The model must already be installed in Ollama.</p>
               </div>
             </div>
-          )}
+          ) : null}
           <div className="mt-7 flex items-center justify-between border-t border-[#eee3d1] pt-5">
             <div className="flex items-center gap-2 text-[10px] text-[#928069]"><Database size={14} />Settings saved in SQL Server</div>
             <div className="flex items-center gap-2">
-              <button type="button" className="secondary-button" disabled={isTestingProvider || isLoading} onClick={onTest}>
+              {settings.screeningProviderMode !== 'azure' && <button type="button" className="secondary-button" disabled={isTestingProvider || isLoading} onClick={() => onTest(settings.screeningProviderMode === 'local' ? 'local' : 'api')}>
                 {isTestingProvider ? <LoaderCircle size={14} className="animate-spin" /> : <RefreshCw size={14} />}
                 Test connection
-              </button>
+              </button>}
               <button type="submit" className="primary-button" disabled={isLoading || isTestingProvider}>{isLoading && <LoaderCircle size={14} className="animate-spin" />}Save settings</button>
             </div>
           </div>

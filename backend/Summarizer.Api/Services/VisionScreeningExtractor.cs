@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using UglyToad.PdfPig;
 using Summarizer.Api.Models;
 
@@ -13,9 +14,21 @@ public sealed class VisionScreeningExtractor(
     IConfiguration configuration,
     ILogger<VisionScreeningExtractor> logger)
 {
-    private const int MaximumPages = 30;
-    private const int MaximumImageBytes = 25 * 1024 * 1024;
+    private const int MaximumPages = 100;
+    private const int MaximumImageBytes = 80 * 1024 * 1024;
+    private const int BolDetectionBatchSize = 6;
+    private const int SharedContextPageCount = 6;
+    private static readonly HashSet<string> SharedHeadingNames = new(StringComparer.Ordinal)
+    {
+        "REMITTERSNAME", "BENEFICIARYSNAME", "DIRECTOR", "LOCALINVOICEBILLTO",
+        "NAMEOFTHEPROPRIETORSHIPFIRM", "NAMEOFSIGNATORYCA"
+    };
+    private static readonly HashSet<string> FullDocumentSharedHeadingNames = new(StringComparer.Ordinal)
+    {
+        "DIRECTOR", "NAMEOFTHEPROPRIETORSHIPFIRM", "NAMEOFSIGNATORYCA"
+    };
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+    private static readonly Regex PageMarkerPattern = new(@"(?m)^--- Page (?<page>\d+) ---\s*(?:\r?\n|$)", RegexOptions.Compiled);
 
     public async Task<VisionScreeningOutcome> ExtractAsync(
         IReadOnlyCollection<TemplateRowDefinition> templateRows,
@@ -32,21 +45,33 @@ public sealed class VisionScreeningExtractor(
             return new VisionScreeningOutcome([], "The PDF renderer could not create page images. Install Poppler (pdftoppm) or configure Ocr:PdfToImageCommand, then process the document again.");
         }
         if (pages.Count == 1)
-            return await ExtractMultipleBolsFromPageAsync(templateRows, source, settings, pages[0], cancellationToken);
+        {
+            var singlePageOutcome = await ExtractMultipleBolsFromPageAsync(templateRows, source, settings, pages[0], cancellationToken);
+            if (singlePageOutcome.ConfigurationMessage is not null) return singlePageOutcome;
+            var singlePageSharedRows = GetSharedRows(templateRows);
+            var singlePageShared = await ExtractSharedRowsFromImagesAsync(singlePageSharedRows, source.Name, settings, pages, cancellationToken);
+            if (singlePageShared.ConfigurationMessage is not null) return new VisionScreeningOutcome([], singlePageShared.ConfigurationMessage);
+            var bolCount = singlePageOutcome.Suggestions.Select(row => row.BolIndex).Distinct().Count();
+            return new VisionScreeningOutcome(ApplySharedRows(singlePageOutcome.Suggestions, singlePageSharedRows, singlePageShared.Values, source.Index, source.Name, bolCount), null);
+        }
 
         var split = await FindBolsAsync(source, settings, pages, cancellationToken);
         if (split.ConfigurationMessage is not null)
             return new VisionScreeningOutcome([], split.ConfigurationMessage);
-        var bols = split.Ranges;
+        var bols = split.Segments;
         var suggestions = new List<SuggestedScreeningRow>();
+        var sharedRows = GetSharedRows(templateRows);
+        var shared = await ExtractSharedRowsFromImagesAsync(sharedRows, source.Name, settings, pages, cancellationToken);
+        if (shared.ConfigurationMessage is not null) return new VisionScreeningOutcome([], shared.ConfigurationMessage);
         for (var i = 0; i < bols.Count; i++)
         {
-            var bolPages = pages.Skip(bols[i].StartPage - 1).Take(bols[i].EndPage - bols[i].StartPage + 1).ToArray();
+            var pageNumbers = bols[i].ToHashSet();
+            var bolPages = pages.Where(page => pageNumbers.Contains(page.PageNumber)).ToArray();
             var outcome = await ExtractBolAsync(templateRows, source, settings, bolPages, i + 1, cancellationToken);
             if (outcome.ConfigurationMessage is not null) return new VisionScreeningOutcome([], outcome.ConfigurationMessage);
             suggestions.AddRange(outcome.Suggestions);
         }
-        return new VisionScreeningOutcome(suggestions, null);
+        return new VisionScreeningOutcome(ApplySharedRows(suggestions, sharedRows, shared.Values, source.Index, source.Name, bols.Count), null);
     }
 
     private async Task<VisionScreeningOutcome> ExtractMultipleBolsFromPageAsync(
@@ -106,71 +131,300 @@ public sealed class VisionScreeningExtractor(
         if (string.IsNullOrWhiteSpace(source.Text))
             return new VisionScreeningOutcome([], "The PDF did not contain readable text for BOL extraction.");
 
-        var result = await aiProviderService.AnalyzeAsync(
-            settings,
-            settings.ScreeningProviderMode,
-            BuildTextPrompt(templateRows, source.Name),
-            source.Text,
-            cancellationToken);
-        if (result.RequiresConfiguration) return new VisionScreeningOutcome([], result.Content);
-
-        var values = ParseValues(result.Content)
-            .Where(value => value.BolIndex > 0 && templateRows.Any(row => row.RowNumber == value.TemplateRowNumber))
-            .GroupBy(value => (value.BolIndex, value.TemplateRowNumber))
-            .Select(group => group.First())
-            .ToArray();
-        if (values.Length == 0)
+        var textPages = SplitTextPages(source.Text);
+        (IReadOnlyList<IReadOnlyList<int>> Segments, string? ConfigurationMessage) segments;
+        if (textPages.Count > 1)
         {
-            logger.LogWarning("Text extraction returned no valid BOL rows for {Document}. Response prefix: {Response}", source.Name, result.Content[..Math.Min(result.Content.Length, 300)]);
-            return new VisionScreeningOutcome([], "The document was read but no BOL records could be extracted. Check the selected AI model and retry.");
+            segments = await FindBolSegmentsFromTextAsync(source, settings, textPages, cancellationToken);
         }
-
-        var bolIndexes = values.Select(item => item.BolIndex).Distinct().Order().ToArray();
-        var suggestions = bolIndexes.SelectMany(bolIndex => templateRows.Select(row =>
+        else
         {
-            var value = values.FirstOrDefault(item => item.BolIndex == bolIndex && item.TemplateRowNumber == row.RowNumber);
-            var entityName = value?.EntityName?.Trim();
-            if (string.IsNullOrWhiteSpace(entityName))
-                return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, null, null, source.Name, value?.SourcePageNumber, 0m, "not-found", BolIndex: bolIndex);
+            IReadOnlyList<IReadOnlyList<int>> singleSegment = new IReadOnlyList<int>[] { new[] { textPages.Keys.FirstOrDefault(1) } };
+            segments = (singleSegment, null);
+        }
+        if (segments.ConfigurationMessage is not null) return new VisionScreeningOutcome([], segments.ConfigurationMessage);
 
-            var entityType = NormalizeEntityType(value?.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(row.Heading);
-            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        var sharedRows = GetSharedRows(templateRows);
+        var shared = await ExtractSharedRowsFromTextAsync(sharedRows, source.Name, settings, textPages, cancellationToken);
+        if (shared.ConfigurationMessage is not null) return new VisionScreeningOutcome([], shared.ConfigurationMessage);
+
+        var suggestions = new List<SuggestedScreeningRow>();
+        for (var index = 0; index < segments.Segments.Count; index++)
+        {
+            var bolIndex = index + 1;
+            var pageNumbers = segments.Segments[index];
+            var bolText = string.Join(Environment.NewLine, pageNumbers.Select(page => $"--- Page {page} ---{Environment.NewLine}{textPages[page]}"));
+            var result = await aiProviderService.AnalyzeAsync(
+                settings,
+                settings.ScreeningProviderMode,
+                BuildTextPrompt(templateRows, source.Name, bolIndex, pageNumbers),
+                bolText,
+                cancellationToken);
+            if (result.RequiresConfiguration) return new VisionScreeningOutcome([], result.Content);
+
+            var values = ParseValues(result.Content)
+                .Where(value => templateRows.Any(row => row.RowNumber == value.TemplateRowNumber))
+                .GroupBy(value => value.TemplateRowNumber)
+                .Select(group => group.First())
+                .ToArray();
+            if (values.Length == 0)
             {
-                ["Name*"] = entityName,
-                ["Entity Type*"] = entityType
-            };
-            return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, entityName, entityType, source.Name, value?.SourcePageNumber, Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, bolIndex);
-        })).ToArray();
-        return new VisionScreeningOutcome(suggestions, null);
+                logger.LogWarning("Text extraction returned no valid BOL {Bol} rows for {Document}. Response prefix: {Response}", bolIndex, source.Name, result.Content[..Math.Min(result.Content.Length, 300)]);
+                return new VisionScreeningOutcome([], $"The text in BOL {bolIndex} was read but its template fields could not be extracted. No partial result was saved.");
+            }
+
+            suggestions.AddRange(templateRows.Select(row =>
+            {
+                var value = values.FirstOrDefault(item => item.TemplateRowNumber == row.RowNumber);
+                var entityName = value?.EntityName?.Trim();
+                int? pageNumber = value?.SourcePageNumber is int reported && pageNumbers.Contains(reported) ? reported : null;
+                if (string.IsNullOrWhiteSpace(entityName))
+                    return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, null, null, source.Name, pageNumber, 0m, "not-found", BolIndex: bolIndex);
+
+                var entityType = NormalizeEntityType(value?.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(row.Heading);
+                var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Name*"] = entityName, ["Entity Type*"] = entityType };
+                return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, entityName, entityType, source.Name, pageNumber, Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, bolIndex);
+            }));
+        }
+        return new VisionScreeningOutcome(ApplySharedRows(suggestions, sharedRows, shared.Values, source.Index, source.Name, segments.Segments.Count), null);
     }
 
-    private async Task<(IReadOnlyList<BolRange> Ranges, string? ConfigurationMessage)> FindBolsAsync(
+    private async Task<(IReadOnlyDictionary<int, VisionRowValue> Values, string? ConfigurationMessage)> ExtractSharedRowsFromImagesAsync(
+        IReadOnlyCollection<TemplateRowDefinition> sharedRows, string sourceName, ProviderSettings settings,
+        IReadOnlyList<PageImage> pages, CancellationToken cancellationToken)
+    {
+        var values = new Dictionary<int, VisionRowValue>();
+        var directorCandidates = new List<VisionRowValue>();
+        if (sharedRows.Count == 0) return (values, null);
+        var openingRows = sharedRows.Where(row => !IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        var openingPages = pages.Where(page => page.PageNumber <= SharedContextPageCount).ToArray();
+        if (openingRows.Length > 0 && openingPages.Length > 0)
+        {
+            var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
+                BuildSharedPrompt(openingRows, sourceName, openingPages.Select(page => page.PageNumber), openingPages: true),
+                openingPages.Select(page => page.Image).ToArray(), cancellationToken);
+            if (result.RequiresConfiguration) return (values, result.Content);
+            AddSharedValues(values, ParseValues(result.Content), openingRows, directorCandidates);
+        }
+
+        var fullDocumentRows = sharedRows.Where(row => IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        foreach (var batch in pages.OrderBy(page => page.PageNumber).Chunk(BolDetectionBatchSize))
+        {
+            if (fullDocumentRows.Length == 0) break;
+            var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
+            var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
+                BuildSharedPrompt(fullDocumentRows, sourceName, pageNumbers),
+                batch.Select(page => page.Image).ToArray(), cancellationToken);
+            if (result.RequiresConfiguration) return (values, result.Content);
+            AddSharedValues(values, ParseValues(result.Content), fullDocumentRows, directorCandidates);
+        }
+        AssignDirectorCandidates(values, sharedRows, directorCandidates);
+        return (values, null);
+    }
+
+    private async Task<(IReadOnlyDictionary<int, VisionRowValue> Values, string? ConfigurationMessage)> ExtractSharedRowsFromTextAsync(
+        IReadOnlyCollection<TemplateRowDefinition> sharedRows, string sourceName, ProviderSettings settings,
+        SortedDictionary<int, string> pages, CancellationToken cancellationToken)
+    {
+        var values = new Dictionary<int, VisionRowValue>();
+        var directorCandidates = new List<VisionRowValue>();
+        if (sharedRows.Count == 0) return (values, null);
+        var openingRows = sharedRows.Where(row => !IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        var openingPages = pages.Where(page => page.Key <= SharedContextPageCount).ToArray();
+        if (openingRows.Length > 0 && openingPages.Length > 0)
+        {
+            var pageNumbers = openingPages.Select(page => page.Key).ToArray();
+            var text = string.Join(Environment.NewLine, openingPages.Select(page => $"--- Page {page.Key} ---{Environment.NewLine}{page.Value}"));
+            var result = await aiProviderService.AnalyzeAsync(settings, settings.ScreeningProviderMode,
+                BuildSharedPrompt(openingRows, sourceName, pageNumbers, openingPages: true), text, cancellationToken);
+            if (result.RequiresConfiguration) return (values, result.Content);
+            AddSharedValues(values, ParseValues(result.Content), openingRows, directorCandidates);
+        }
+
+        var fullDocumentRows = sharedRows.Where(row => IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        foreach (var batch in pages.ToArray().Chunk(BolDetectionBatchSize))
+        {
+            if (fullDocumentRows.Length == 0) break;
+            var pageNumbers = batch.Select(page => page.Key).ToArray();
+            var text = string.Join(Environment.NewLine, batch.Select(page => $"--- Page {page.Key} ---{Environment.NewLine}{page.Value}"));
+            var result = await aiProviderService.AnalyzeAsync(settings, settings.ScreeningProviderMode,
+                BuildSharedPrompt(fullDocumentRows, sourceName, pageNumbers), text, cancellationToken);
+            if (result.RequiresConfiguration) return (values, result.Content);
+            AddSharedValues(values, ParseValues(result.Content), fullDocumentRows, directorCandidates);
+        }
+        AssignDirectorCandidates(values, sharedRows, directorCandidates);
+        return (values, null);
+    }
+
+    private static void AddSharedValues(Dictionary<int, VisionRowValue> target, IReadOnlyCollection<VisionRowValue> found,
+        IReadOnlyCollection<TemplateRowDefinition> requestedRows, ICollection<VisionRowValue> directorCandidates)
+    {
+        var rowsByNumber = requestedRows.ToDictionary(row => row.RowNumber);
+        foreach (var value in found.Where(value => rowsByNumber.ContainsKey(value.TemplateRowNumber)
+            && !string.IsNullOrWhiteSpace(value.EntityName)).OrderBy(value => value.TemplateRowNumber))
+        {
+            if (NormalizeHeading(rowsByNumber[value.TemplateRowNumber].Heading) == "DIRECTOR")
+            {
+                directorCandidates.Add(value);
+                continue;
+            }
+            target.TryAdd(value.TemplateRowNumber, value);
+        }
+    }
+
+    private static void AssignDirectorCandidates(Dictionary<int, VisionRowValue> values,
+        IReadOnlyCollection<TemplateRowDefinition> sharedRows, IEnumerable<VisionRowValue> candidates)
+    {
+        var directorRows = sharedRows.Where(row => NormalizeHeading(row.Heading) == "DIRECTOR")
+            .OrderBy(row => row.RowNumber).ToArray();
+        var distinctCandidates = candidates
+            .Where(candidate => !string.IsNullOrWhiteSpace(candidate.EntityName))
+            .GroupBy(candidate => NormalizeHeading(candidate.EntityName!))
+            .Select(group => group.First())
+            .ToArray();
+        for (var index = 0; index < Math.Min(directorRows.Length, distinctCandidates.Length); index++)
+            values[directorRows[index].RowNumber] = distinctCandidates[index];
+    }
+
+    private static IReadOnlyCollection<TemplateRowDefinition> GetSharedRows(IReadOnlyCollection<TemplateRowDefinition> rows) =>
+        rows.Where(row => SharedHeadingNames.Contains(NormalizeHeading(row.Heading))).ToArray();
+
+    private static string NormalizeHeading(string heading) => new(heading.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
+
+    private static bool IsFullDocumentSharedHeading(string heading) =>
+        FullDocumentSharedHeadingNames.Contains(NormalizeHeading(heading));
+
+    private static IReadOnlyCollection<SuggestedScreeningRow> ApplySharedRows(
+        IReadOnlyCollection<SuggestedScreeningRow> suggestions, IReadOnlyCollection<TemplateRowDefinition> sharedRows,
+        IReadOnlyDictionary<int, VisionRowValue> sharedValues, int sourceIndex, string sourceName, int bolCount)
+    {
+        if (sharedRows.Count == 0 || bolCount == 0) return suggestions;
+        var sharedRowNumbers = sharedRows.Select(row => row.RowNumber).ToHashSet();
+        var result = suggestions.Where(row => !sharedRowNumbers.Contains(row.TemplateRowNumber)).ToList();
+        for (var bolIndex = 1; bolIndex <= bolCount; bolIndex++)
+        foreach (var row in sharedRows)
+        {
+            sharedValues.TryGetValue(row.RowNumber, out var value);
+            var name = value?.EntityName?.Trim();
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                result.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, null, null, sourceName,
+                    value?.SourcePageNumber, 0m, "not-found", BolIndex: bolIndex));
+                continue;
+            }
+            var type = NormalizeEntityType(value?.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(row.Heading);
+            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Name*"] = name, ["Entity Type*"] = type };
+            result.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, name, type, sourceName,
+                value?.SourcePageNumber, Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, bolIndex));
+        }
+        return result;
+    }
+
+    private async Task<(IReadOnlyList<IReadOnlyList<int>> Segments, string? ConfigurationMessage)> FindBolSegmentsFromTextAsync(
+        ScreeningSource source,
+        ProviderSettings settings,
+        SortedDictionary<int, string> pages,
+        CancellationToken cancellationToken)
+    {
+        var pageRoles = new Dictionary<int, string>();
+        foreach (var batch in pages.ToArray().Chunk(BolDetectionBatchSize))
+        {
+            var pageNumbers = batch.Select(page => page.Key).ToArray();
+            var text = string.Join(Environment.NewLine, batch.Select(page => $"--- Page {page.Key} ---{Environment.NewLine}{page.Value}"));
+            var result = await aiProviderService.AnalyzeAsync(
+                settings,
+                settings.ScreeningProviderMode,
+                BuildTextBolSplitPrompt(source.Name, pages.Count, pageNumbers),
+                text,
+                cancellationToken);
+            if (result.RequiresConfiguration) return ([], result.Content);
+            var labels = ParseBolPageLabels(result.Content, pageNumbers);
+            if (labels is null)
+                return ([], $"The BOL boundaries in pages {pageNumbers[0]}–{pageNumbers[^1]} could not be identified reliably. No partial extraction was saved.");
+            foreach (var (pageNumber, role) in labels) pageRoles[pageNumber] = role;
+        }
+
+        var segments = GroupBolPages(pages.Keys, pageRoles);
+        return segments.Count == 0
+            ? ([], "No Bills of Lading were detected in this PDF. Confirm that it contains readable BOL pages and retry.")
+            : (segments, null);
+    }
+
+    private static SortedDictionary<int, string> SplitTextPages(string text)
+    {
+        var matches = PageMarkerPattern.Matches(text);
+        if (matches.Count == 0) return new SortedDictionary<int, string> { [1] = text };
+        var pages = new SortedDictionary<int, string>();
+        for (var index = 0; index < matches.Count; index++)
+        {
+            var match = matches[index];
+            var start = match.Index + match.Length;
+            var end = index + 1 < matches.Count ? matches[index + 1].Index : text.Length;
+            if (int.TryParse(match.Groups["page"].Value, out var number)) pages[number] = text[start..end].Trim();
+        }
+        return pages;
+    }
+
+    private async Task<(IReadOnlyList<IReadOnlyList<int>> Segments, string? ConfigurationMessage)> FindBolsAsync(
         ScannedScreeningSource source,
         ProviderSettings settings,
         IReadOnlyList<PageImage> pages,
         CancellationToken cancellationToken)
     {
-        var wholeDocument = new[] { new BolRange(1, pages.Count) };
-        if (pages.Count == 1) return (wholeDocument, null);
         try
         {
-            var result = await aiProviderService.AnalyzeImagesAsync(
-                settings,
-                settings.ScreeningProviderMode,
-                BuildBolSplitPrompt(source.Name, pages.Count),
-                pages.Select(page => page.Image).ToArray(),
-                cancellationToken);
-            if (result.RequiresConfiguration) return ([], result.Content);
-            var ranges = ParseBolRanges(result.Content, pages.Count);
-            if (ranges.Count == 0)
-                return ([], "The scanned PDF was read, but the system could not separate its BOLs reliably. Try again or use a searchable PDF.");
-            return (ranges, null);
+            var pageRoles = new Dictionary<int, string>();
+            foreach (var batch in pages.Chunk(BolDetectionBatchSize))
+            {
+                var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
+                var result = await aiProviderService.AnalyzeImagesAsync(
+                    settings,
+                    settings.ScreeningProviderMode,
+                    BuildBolSplitPrompt(source.Name, pages.Count, pageNumbers),
+                    batch.Select(page => page.Image).ToArray(),
+                    cancellationToken);
+                if (result.RequiresConfiguration) return ([], result.Content);
+                var labels = ParseBolPageLabels(result.Content, pageNumbers);
+                if (labels is null)
+                    return ([], $"The BOL boundaries in pages {pageNumbers[0]}–{pageNumbers[^1]} could not be identified reliably. No partial extraction was saved.");
+                foreach (var (pageNumber, role) in labels) pageRoles[pageNumber] = role;
+            }
+
+            var segments = GroupBolPages(pages.Select(page => page.PageNumber), pageRoles);
+            return segments.Count == 0
+                ? ([], "No Bills of Lading were detected in this PDF. Confirm that it contains readable BOL pages and retry.")
+                : (segments, null);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger.LogWarning(exception, "BOL splitting failed for {Document}", source.Name);
             return ([], "The scanned PDF could not be segmented into BOLs. Check the AI provider settings and retry.");
         }
+    }
+
+    private static IReadOnlyList<IReadOnlyList<int>> GroupBolPages(IEnumerable<int> pageNumbers, IReadOnlyDictionary<int, string> pageRoles)
+    {
+        var segments = new List<List<int>>();
+        List<int>? current = null;
+        foreach (var pageNumber in pageNumbers)
+        {
+            var role = pageRoles.GetValueOrDefault(pageNumber, "other");
+            if (role == "start")
+            {
+                current = [];
+                segments.Add(current);
+                current.Add(pageNumber);
+            }
+            else if (role == "continuation" && current is not null)
+            {
+                current.Add(pageNumber);
+            }
+            else if (role == "other")
+            {
+                current = null;
+            }
+        }
+        return segments.Select(segment => (IReadOnlyList<int>)segment).ToArray();
     }
 
     private async Task<VisionScreeningOutcome> ExtractBolAsync(
@@ -358,18 +612,19 @@ public sealed class VisionScreeningExtractor(
         return candidates.FirstOrDefault(File.Exists) ?? "pdftoppm";
     }
 
-    private static string BuildBolSplitPrompt(string sourceName, int pageCount) =>
+    private static string BuildBolSplitPrompt(string sourceName, int pageCount, IReadOnlyCollection<int> pageNumbers) =>
         string.Join(Environment.NewLine,
         [
-            $"The images are the pages of one PDF named {sourceName}, in order. There are {pageCount} pages, numbered 1 to {pageCount} by image order.",
-            "The PDF may contain several separate Bills of Lading (BOLs) one after another. One BOL can span several pages.",
-            "Identify every separate BOL. Return JSON only, in this exact shape:",
-            "{\"bols\":[{\"startPage\":1,\"endPage\":2},{\"startPage\":3,\"endPage\":3}]}",
+            $"These images are selected pages from the full {pageCount}-page scanned PDF named {sourceName}. Their PDF page numbers, in image order, are {string.Join(", ", pageNumbers)}.",
+            "The PDF can contain unrelated paperwork and multiple separate Bills of Lading (BOLs). Each BOL can span several pages.",
+            "Classify every supplied page as exactly one of: start (first page of a new BOL), continuation (another page of the current BOL), or other (not part of any BOL). Do not treat the whole PDF as one BOL.",
+            "A continuation page is not a new BOL even if it repeats the BOL title. Use a new BOL number, a new first-page layout, and document boundaries to distinguish separate BOLs. Pages containing invoices, tax forms, certificates, or unrelated company documents are other.",
+            "Return JSON only, in this exact shape, with one entry for every supplied page and its actual PDF page number:",
+            "{\"pages\":[{\"pageNumber\":7,\"role\":\"start\"},{\"pageNumber\":8,\"role\":\"continuation\"},{\"pageNumber\":9,\"role\":\"start\"},{\"pageNumber\":10,\"role\":\"other\"}]}",
             "Rules:",
-            "- List BOLs in page order, with no overlapping pages.",
-            "- A continuation page belongs to the BOL before it.",
-            "- Account for every page without gaps. Attach cover or separator pages to the nearest BOL; do not extract data from unrelated pages.",
-            "- If there is only one BOL, return a single entry."
+            "- Use only the supplied images; never invent missing page numbers.",
+            "- Pages are only a small batch from a larger file; the first supplied page may be a continuation or unrelated. Do not call it a start just because it appears first in this batch.",
+            "- Return all BOLs visible in the batch, not only the first one."
         ]);
 
     private static string BuildSinglePageBolPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, int pageNumber) =>
@@ -377,6 +632,7 @@ public sealed class VisionScreeningExtractor(
         [
             $"The image is page {pageNumber} of {sourceName}. It may contain one or several separate Bills of Lading (BOLs).",
             "Extract each BOL separately in visual reading order. For every BOL, return the visible value for each requested template heading. Do not combine values across BOLs or invent missing values.",
+            "For SHIPPER'S COUNTRY, read the country from the shipper's address when it is shown there, and return only the country name.",
             "Return JSON only in this shape:",
             "{\"rows\":[{\"bolIndex\":1,\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
             "Use bolIndex 1, 2, 3... in the order the BOLs appear. Repeat each templateRowNumber for every BOL where the heading is visible.",
@@ -400,23 +656,51 @@ public sealed class VisionScreeningExtractor(
             "- Return at most one object for each requested template row number.",
             "- Return one object for every requested row where the entity name is visible.",
             "- Return only entityName and entityTypeCode. Do not return fields or any other document data.",
+            "- For SHIPPER'S COUNTRY, extract the country shown in the shipper's address and return only the country name, not the full address.",
             "- Never use information outside the scanned images.",
             string.Empty,
             "Requested template rows:",
             string.Join(Environment.NewLine, rows.GroupBy(row => row.Heading, StringComparer.OrdinalIgnoreCase).SelectMany(group => group.Select((row, index) => $"- {row.RowNumber}: {row.Heading} (occurrence {index + 1})")))
         ]);
 
-    private static string BuildTextPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName) =>
+    private static string BuildTextBolSplitPrompt(string sourceName, int pageCount, IReadOnlyCollection<int> pageNumbers) =>
         string.Join(Environment.NewLine,
         [
-            $"Extract entities from the complete PDF named {sourceName}. The supplied text includes page markers.",
-            "The PDF may contain multiple separate Bills of Lading (BOLs), and one BOL may span multiple pages. Identify every BOL, preserve their order, and keep their values separate.",
-            "For each BOL, extract the visible value for every requested template heading. Do not merge BOLs or invent missing values.",
+            $"These are text sections from selected pages of the full {pageCount}-page PDF named {sourceName}. Their PDF page numbers are {string.Join(", ", pageNumbers)}.",
+            "The PDF may contain unrelated paperwork and multiple separate Bills of Lading (BOLs). A BOL may span multiple pages.",
+            "Classify each supplied page as exactly one of: start (first page of a new BOL), continuation (another page of the current BOL), or other (not part of a BOL).",
+            "Use BOL numbers, BOL titles, shipping fields, page-number markers, and document boundaries. Do not call a page a new BOL only because a batch starts there. Exclude invoices and unrelated paperwork.",
+            "Return JSON only, with one entry for each supplied page and its actual PDF page number:",
+            "{\"pages\":[{\"pageNumber\":7,\"role\":\"start\"},{\"pageNumber\":8,\"role\":\"continuation\"},{\"pageNumber\":9,\"role\":\"other\"}]}"
+        ]);
+
+    private static string BuildTextPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, int bolIndex, IReadOnlyCollection<int> pageNumbers) =>
+        string.Join(Environment.NewLine,
+        [
+            $"Extract entities only from BOL {bolIndex} in the PDF named {sourceName}. The supplied text contains only pages {string.Join(", ", pageNumbers)} already identified as belonging to this one BOL.",
+            "One BOL may span multiple pages. Extract the visible value for each requested template heading from this BOL only. Do not search for or combine another BOL, and do not invent missing values.",
             "Return JSON only in this exact shape:",
-            "{\"rows\":[{\"bolIndex\":1,\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
-            "Assign bolIndex values 1, 2, 3... in the order each BOL starts. Repeat each templateRowNumber for each BOL where that heading is present. sourcePageNumber is the source PDF page containing the value.",
+            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":7,\"confidence\":0.95}]}",
+            "Return at most one object per requested template row. sourcePageNumber must be a page from the supplied list.",
             "Return only entity names and type codes. Do not put addresses, identifiers, or other details in entityName.",
+            "For SHIPPER'S COUNTRY, extract the country named in the shipper's address and return only the country name.",
             "Requested template headings:",
+            string.Join(Environment.NewLine, rows.Select(row => $"- templateRowNumber {row.RowNumber}: {row.Heading}"))
+        ]);
+
+    private static string BuildSharedPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, IEnumerable<int> pageNumbers, bool openingPages = false) =>
+        string.Join(Environment.NewLine,
+        [
+            openingPages
+                ? $"These are the opening pages ({string.Join(", ", pageNumbers)}) of the full PDF {sourceName}, where the remittance and shared company details appear."
+                : $"These are pages ({string.Join(", ", pageNumbers)}) from the full PDF {sourceName}; search for shared company details that may appear after a BOL.",
+            "Extract the value for each requested shared heading only if it is visibly present on the supplied pages. These values apply to every BOL in this PDF.",
+            "Return one row per requested templateRowNumber. Preserve duplicate rows. For multiple DIRECTOR rows, return distinct director names in order of appearance, one per row; do not repeat a person just because the name appears on several pages. If a value is not present on these pages, return null. Do not infer or invent values.",
+            "For LOCAL INVOICE BILL TO, use the company name shown in the invoice's To or Bill To section, even when the invoice does not print the words 'Local Invoice Bill To'. Return only the company name.",
+            "Return JSON only in this shape:",
+            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
+            "Return only the requested names, not addresses or other details. Type codes: I = individual, O = organisation, V = vessel, U = location or country.",
+            "Requested shared headings:",
             string.Join(Environment.NewLine, rows.Select(row => $"- templateRowNumber {row.RowNumber}: {row.Heading}"))
         ]);
 
@@ -440,24 +724,23 @@ public sealed class VisionScreeningExtractor(
         return first < 0 || last <= first ? null : json[first..(last + 1)];
     }
 
-    private static IReadOnlyList<BolRange> ParseBolRanges(string response, int pageCount)
+    private static Dictionary<int, string>? ParseBolPageLabels(string response, IReadOnlyCollection<int> expectedPages)
     {
         var json = ExtractJsonObject(response);
-        if (json is null) return [];
+        if (json is null) return null;
         try
         {
-            var payload = JsonSerializer.Deserialize<BolSplitResponse>(json, JsonOptions);
-            var ranges = payload?.Bols?
-                .Where(bol => bol.StartPage >= 1 && bol.StartPage <= pageCount && bol.EndPage >= bol.StartPage)
-                .Select(bol => new BolRange(bol.StartPage, Math.Min(bol.EndPage, pageCount)))
-                .OrderBy(range => range.StartPage)
-                .ToArray() ?? [];
-            if (ranges.Length == 0 || ranges[0].StartPage != 1 || ranges[^1].EndPage != pageCount) return [];
-            return ranges.Zip(ranges.Skip(1), (current, next) => current.EndPage + 1 != next.StartPage).Any(gap => gap) ? [] : ranges;
+            var payload = JsonSerializer.Deserialize<BolPageLabelResponse>(json, JsonOptions);
+            var labels = payload?.Pages?
+                .Where(page => expectedPages.Contains(page.PageNumber) && page.Role is not null)
+                .GroupBy(page => page.PageNumber)
+                .ToDictionary(group => group.Key, group => group.First().Role!.Trim().ToLowerInvariant());
+            if (labels is null || labels.Count != expectedPages.Count || labels.Values.Any(role => role is not ("start" or "continuation" or "other"))) return null;
+            return labels;
         }
         catch (JsonException)
         {
-            return [];
+            return null;
         }
     }
 
@@ -494,18 +777,17 @@ public sealed class VisionScreeningExtractor(
         public decimal? Confidence { get; init; }
     }
 
-    private sealed class BolSplitResponse
+    private sealed class BolPageLabelResponse
     {
-        public IReadOnlyCollection<BolSegment>? Bols { get; init; }
+        public IReadOnlyCollection<BolPageLabel>? Pages { get; init; }
     }
 
-    private sealed class BolSegment
+    private sealed class BolPageLabel
     {
-        public int StartPage { get; init; }
-        public int EndPage { get; init; }
+        public int PageNumber { get; init; }
+        public string? Role { get; init; }
     }
 
     private sealed record PageImage(int PageNumber, AiImage Image);
-    private sealed record BolRange(int StartPage, int EndPage);
     private sealed record RenderedPdfPage(int PageNumber, string MediaType, byte[] Bytes);
 }

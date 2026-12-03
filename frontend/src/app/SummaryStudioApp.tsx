@@ -371,7 +371,10 @@ export function SummaryStudioApp({ user, onLogout }: SummaryStudioAppProps) {
     event.preventDefault()
     try {
       setIsLoading(true)
-      const saved = await api.updateSettings(settings, apiKey, azureOcrKey)
+      const settingsToSave = settings.screeningProviderMode === 'azure'
+        ? settings
+        : { ...settings, providerMode: settings.screeningProviderMode }
+      const saved = await api.updateSettings(settingsToSave, apiKey, azureOcrKey)
       setSettings(saved)
       setProvider(saved.providerMode)
       setApiKey('')
@@ -385,11 +388,12 @@ export function SummaryStudioApp({ user, onLogout }: SummaryStudioAppProps) {
     }
   }
 
-  const testProvider = async () => {
+  const testProvider = async (mode: ProviderMode) => {
     try {
       setIsTestingProvider(true)
       setProviderTest(null)
-      const saved = await api.updateSettings(settings, apiKey, azureOcrKey)
+      const settingsToSave = { ...settings, providerMode: mode }
+      const saved = await api.updateSettings(settingsToSave, apiKey, azureOcrKey)
       setSettings(saved)
       setProvider(saved.providerMode)
       setApiKey('')
@@ -399,8 +403,8 @@ export function SummaryStudioApp({ user, onLogout }: SummaryStudioAppProps) {
       setProviderTest({
         success: false,
         message: error instanceof Error ? error.message : 'Provider connection test failed.',
-        provider: settings.providerMode === 'local' ? 'Ollama' : 'AI API',
-        endpoint: settings.providerMode === 'local' ? settings.localBaseUrl : settings.apiBaseUrl,
+        provider: mode === 'local' ? 'Ollama' : 'AI API',
+        endpoint: mode === 'local' ? settings.localBaseUrl : settings.apiBaseUrl,
       })
     } finally {
       setIsTestingProvider(false)

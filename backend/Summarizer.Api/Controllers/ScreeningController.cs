@@ -153,10 +153,21 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
     public async Task<ActionResult> Export(Guid id, CancellationToken token)
     {
         var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).SingleOrDefaultAsync(x => x.Id == id, token); if (run is null) return NotFound();
-        var output = processor.ExportCompletedTemplate(run.Template, run.Rows.ToArray(), StoragePath("screening/exports")); run.OutputPath = output; run.UpdatedAtUtc = DateTime.UtcNow;
+        var templateFilePath = ResolveTemplateFilePath(run.Template);
+        if (templateFilePath is null)
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "The Excel template file is unavailable.", detail: "The template path saved for this run is no longer available, and the template file was not found in the current storage folder. Restore the uploaded template file to the configured storage/files/templates folder, then retry the download.");
+        var output = processor.ExportCompletedTemplate(run.Template, run.Rows.ToArray(), StoragePath("screening/exports"), templateFilePath); run.OutputPath = output; run.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(token); await audit.RecordAsync("screening.run.downloaded", targetType: "screening-run", targetId: run.Id.ToString(), detail: run.Template.Name, cancellationToken: token); return PhysicalFile(output, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"{run.Template.Name}-completed.xlsx");
     }
     private string StoragePath(string folder) => Path.GetFullPath(Path.Combine(config["Storage:FilesPath"] ?? "../../storage/files", folder), environment.ContentRootPath);
+    private string? ResolveTemplateFilePath(ScreeningTemplate template)
+    {
+        if (System.IO.File.Exists(template.StoragePath)) return template.StoragePath;
+        var storedFileName = Path.GetFileName(template.StoragePath);
+        if (string.IsNullOrWhiteSpace(storedFileName)) return null;
+        var relocatedPath = Path.Combine(StoragePath("templates"), storedFileName);
+        return System.IO.File.Exists(relocatedPath) ? relocatedPath : null;
+    }
     private static Dictionary<string, string> CreateFields(string? name, string? type) { var fields = new Dictionary<string, string>(); if (!string.IsNullOrWhiteSpace(name)) fields["Name*"] = name; if (!string.IsNullOrWhiteSpace(type)) fields["Entity Type*"] = type; return fields; }
     private static ScreeningTemplateResponse ToResponse(ScreeningTemplate x) => new(x.Id, x.Name, x.Version, x.OriginalName, x.WorksheetName, ScreeningProcessorService.DeserializeRows(x.RowsJson).Count, x.IsActive, x.CreatedAtUtc);
         private static ScreeningRunResponse ToResponse(ScreeningRun x) => new(x.Id, x.TemplateId, x.Template.Name, x.Status, x.ProcessingMessage, x.SourceFiles.Count > 0 ? x.SourceFiles.OrderBy(s => s.SourceFileIndex).Select(s => s.OriginalName).ToArray() : JsonSerializer.Deserialize<List<string>>(x.SourceFilesJson) ?? [], x.CreatedAtUtc, x.CreatedByUserId, x.Rows.OrderBy(r => r.SourceFileIndex).ThenBy(r => r.BolIndex).ThenBy(r => r.TemplateRowNumber).Select(r => new ScreeningRowResponse(r.Id, r.TemplateRowNumber, r.SourceFileIndex, r.Heading, r.EntityName, r.EntityTypeCode, JsonSerializer.Deserialize<Dictionary<string, string>>(r.ExtractedFieldsJson) ?? [], r.SourceFileName, r.SourcePageNumber, r.Confidence, r.Status, r.BolIndex)).ToArray());

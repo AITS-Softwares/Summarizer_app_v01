@@ -16,9 +16,21 @@ public sealed class AzureDocumentIntelligenceService(
     ILogger<AzureDocumentIntelligenceService> logger)
 {
     private const string ApiVersion = "2024-11-30";
+    private const int SharedContextPageCount = 6;
+    private static readonly HashSet<string> SharedHeadingNames = new(StringComparer.Ordinal)
+    {
+        "REMITTERSNAME", "BENEFICIARYSNAME", "DIRECTOR", "LOCALINVOICEBILLTO",
+        "NAMEOFTHEPROPRIETORSHIPFIRM", "NAMEOFSIGNATORYCA"
+    };
+    private static readonly HashSet<string> FullDocumentSharedHeadingNames = new(StringComparer.Ordinal)
+    {
+        "DIRECTOR", "NAMEOFTHEPROPRIETORSHIPFIRM", "NAMEOFSIGNATORYCA"
+    };
     private static readonly Regex BolNumberPattern = new(@"\b(?:bill\s+of\s+lading|b\s*/\s*l|bol)\s*(?:no\.?|number|num\.?|#)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9./\-]{2,})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex BolTitlePattern = new(@"\b(?:bill\s+of\s+lading|b\s*/\s*l|bol\s+no\.?|bol\s+number)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex FirstPagePattern = new(@"\b(?:page|pg\.?)\s*1\s*(?:of|/)\s*\d+\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex BolContinuationPattern = new(@"\b(shipper|consignee|notify\s+party|vessel|port\s+of\s+loading|port\s+of\s+discharge|container\s*(?:no|number)?|seal\s*(?:no|number)?|gross\s+weight|marks\s+and\s+numbers|description\s+of\s+goods|freight\s+payable|place\s+of\s+receipt)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex OtherDocumentPattern = new(@"\b(commercial\s+invoice|proforma\s+invoice|tax\s+invoice|acknowledg(?:e)?ment\s+receipt|income\s+tax|passport|certificate\s+of\s+incorporation|financial\s+statement|balance\s+sheet|form\s+no\.?\s*16|purchase\s+order)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string NormalizeEndpoint(string? value) => value?.Trim().TrimEnd('/') ?? string.Empty;
 
@@ -41,14 +53,68 @@ public sealed class AzureDocumentIntelligenceService(
             var bolSegments = SegmentBolPages(pagesByNumber);
 
             var headings = templateRows.OrderBy(x => x.RowNumber).ToArray();
-            var aliases = headings.Select((row, index) => (row, alias: $"Field{index + 1:00} {row.Heading}")).ToArray();
+            var directorOccurrence = 0;
+            var aliases = headings.Select((row, index) =>
+            {
+                var normalizedHeading = NormalizeHeading(row.Heading);
+                var query = normalizedHeading == "DIRECTOR"
+                    ? $"DIRECTOR distinct person #{++directorOccurrence} in order of appearance"
+                    : normalizedHeading == "LOCALINVOICEBILLTO"
+                        ? "LOCAL INVOICE BILL TO: company named in the invoice's To or Bill To section; return company name only"
+                    : normalizedHeading == "SHIPPERSCOUNTRY"
+                        ? "SHIPPER'S COUNTRY: country stated in the shipper's address; return country only"
+                        : row.Heading;
+                return (row, alias: $"Field{index + 1:00} {query}");
+            }).ToArray();
+            var sharedAliases = aliases.Where(item => IsSharedHeading(item.row.Heading)).ToArray();
+            var openingSharedAliases = sharedAliases.Where(item => !IsFullDocumentSharedHeading(item.row.Heading)).ToArray();
+            var fullDocumentSharedAliases = sharedAliases.Where(item => IsFullDocumentSharedHeading(item.row.Heading)).ToArray();
+            var bolAliases = aliases.Where(item => !IsSharedHeading(item.row.Heading)).ToArray();
+            var sharedValues = new Dictionary<int, string?>();
+            var openingPageNumbers = pagesByNumber.Keys.Where(page => page <= SharedContextPageCount).ToArray();
+            var allPageNumbers = pagesByNumber.Keys.ToArray();
+            int? sharedSourcePage = openingPageNumbers.Length == 0 ? null : openingPageNumbers[0];
+
+            async Task<string?> ExtractSharedAliasesAsync((TemplateRowDefinition row, string alias)[] requestedAliases, int[] pageNumbers)
+            {
+                foreach (var batch in requestedAliases.Chunk(20))
+                {
+                    if (pageNumbers.Length == 0) break;
+                    var queryFields = string.Join(",", batch.Select(x => x.alias));
+                    var pages = string.Join(",", pageNumbers);
+                    var modelUrl = $"{NormalizeEndpoint(settings.AzureDocumentIntelligenceEndpoint)}/documentintelligence/documentModels/{Uri.EscapeDataString(settings.AzureDocumentIntelligenceModel)}:analyze?api-version={ApiVersion}&pages={Uri.EscapeDataString(pages)}&features=queryFields&queryFields={Uri.EscapeDataString(queryFields)}";
+                    using var extracted = await SubmitFileAsync(client, modelUrl, filePath, cancellationToken);
+                    if (extracted is null) return "Azure could not extract shared fields from the requested PDF pages. Check the configured model and query-field support.";
+                    var fieldMap = ReadQueryFields(extracted.RootElement);
+                    foreach (var (row, alias) in batch)
+                    {
+                        fieldMap.TryGetValue(alias, out var value);
+                        sharedValues[row.RowNumber] = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                    }
+                }
+                return null;
+            }
+            var sharedError = await ExtractSharedAliasesAsync(openingSharedAliases, openingPageNumbers);
+            if (sharedError is not null) return new AzureScreeningOutcome([], sharedError);
+            sharedError = await ExtractSharedAliasesAsync(fullDocumentSharedAliases, allPageNumbers);
+            if (sharedError is not null) return new AzureScreeningOutcome([], sharedError);
+            var directorAliases = fullDocumentSharedAliases.Where(item => NormalizeHeading(item.row.Heading) == "DIRECTOR").ToArray();
+            var distinctDirectorNames = directorAliases
+                .Select(item => sharedValues.GetValueOrDefault(item.row.RowNumber))
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Select(value => value!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            for (var index = 0; index < directorAliases.Length; index++)
+                sharedValues[directorAliases[index].row.RowNumber] = index < distinctDirectorNames.Length ? distinctDirectorNames[index] : null;
+
             var all = new List<SuggestedScreeningRow>();
             foreach (var segment in bolSegments)
             {
                 var pageNumbers = segment.PageNumbers;
                 var bolIndex = segment.BolIndex;
                 var pages = string.Join(",", pageNumbers);
-                foreach (var batch in aliases.Chunk(20))
+                foreach (var batch in bolAliases.Chunk(20))
                 {
                     var queryFields = string.Join(",", batch.Select(x => x.alias));
                     var modelUrl = $"{NormalizeEndpoint(settings.AzureDocumentIntelligenceEndpoint)}/documentintelligence/documentModels/{Uri.EscapeDataString(settings.AzureDocumentIntelligenceModel)}:analyze?api-version={ApiVersion}&pages={Uri.EscapeDataString(pages)}&features=queryFields&queryFields={Uri.EscapeDataString(queryFields)}";
@@ -63,6 +129,14 @@ public sealed class AzureDocumentIntelligenceService(
                         IReadOnlyDictionary<string, string>? fields = value is null ? null : new Dictionary<string, string> { ["Name*"] = value, ["Entity Type*"] = type ?? string.Empty };
                         all.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, value, type, sourceName, pageNumbers.Count == 1 ? pageNumbers[0] : null, value is null ? 0m : 0.8m, value is null ? "not-found" : "needs-review", fields, bolIndex));
                     }
+                }
+                foreach (var (row, _) in sharedAliases)
+                {
+                    sharedValues.TryGetValue(row.RowNumber, out var value);
+                    var type = value is null ? null : InferEntityType(row.Heading);
+                    IReadOnlyDictionary<string, string>? fields = value is null ? null : new Dictionary<string, string> { ["Name*"] = value, ["Entity Type*"] = type ?? string.Empty };
+                    var sourcePage = IsFullDocumentSharedHeading(row.Heading) ? null : sharedSourcePage;
+                    all.Add(new SuggestedScreeningRow(sourceIndex, row.Heading, row.RowNumber, value, type, sourceName, sourcePage, value is null ? 0m : 0.8m, value is null ? "not-found" : "needs-review", fields, bolIndex));
                 }
             }
             if (all.Count == 0) return new AzureScreeningOutcome([], "Azure Layout found no BOL pages to process.");
@@ -81,6 +155,15 @@ public sealed class AzureDocumentIntelligenceService(
     }
 
     private sealed record BolPageSegment(int BolIndex, List<int> PageNumbers);
+
+    private static bool IsSharedHeading(string heading) =>
+        SharedHeadingNames.Contains(new string(heading.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray()));
+
+    private static bool IsFullDocumentSharedHeading(string heading) =>
+        FullDocumentSharedHeadingNames.Contains(new string(heading.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray()));
+
+    private static string NormalizeHeading(string heading) =>
+        new(heading.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
 
     private static SortedDictionary<int, string> ReadPages(JsonElement root)
     {
@@ -101,25 +184,34 @@ public sealed class AzureDocumentIntelligenceService(
     {
         var segments = new List<BolPageSegment>();
         string? currentBolNumber = null;
+        BolPageSegment? current = null;
         foreach (var (pageNumber, pageText) in pages)
         {
             var numberMatch = BolNumberPattern.Match(pageText);
             var pageBolNumber = numberMatch.Success ? numberMatch.Groups[1].Value.Trim().TrimEnd('.', ',') : null;
             var hasBolTitle = BolTitlePattern.IsMatch(pageText);
-            var beginsNumberedDocument = hasBolTitle && FirstPagePattern.IsMatch(pageText);
-            var startsNewBol = segments.Count == 0
-                || (pageBolNumber is not null && currentBolNumber is not null && !pageBolNumber.Equals(currentBolNumber, StringComparison.OrdinalIgnoreCase))
-                || (beginsNumberedDocument && segments.Count > 0);
+            var looksLikeBolPage = hasBolTitle || pageBolNumber is not null || BolContinuationPattern.IsMatch(pageText);
+            var beginsNumberedDocument = looksLikeBolPage && FirstPagePattern.IsMatch(pageText);
+            var hasDifferentBolNumber = pageBolNumber is not null && currentBolNumber is not null
+                && !pageBolNumber.Equals(currentBolNumber, StringComparison.OrdinalIgnoreCase);
+            var startsNewBol = looksLikeBolPage && (current is null || hasDifferentBolNumber || beginsNumberedDocument);
             if (startsNewBol)
             {
-                segments.Add(new BolPageSegment(segments.Count + 1, []));
+                current = new BolPageSegment(segments.Count + 1, []);
+                segments.Add(current);
                 currentBolNumber = pageBolNumber;
             }
-            else if (pageBolNumber is not null)
+            else if (current is not null && looksLikeBolPage)
             {
-                currentBolNumber ??= pageBolNumber;
+                if (pageBolNumber is not null) currentBolNumber ??= pageBolNumber;
             }
-            segments[^1].PageNumbers.Add(pageNumber);
+
+            if (current is not null && looksLikeBolPage) current.PageNumbers.Add(pageNumber);
+            else if (current is not null && OtherDocumentPattern.IsMatch(pageText))
+            {
+                current = null;
+                currentBolNumber = null;
+            }
         }
         return segments;
     }
