@@ -104,7 +104,8 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                     suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
                     continue;
                 }
-                var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, token);
+                var imageSource = pdfSources.FirstOrDefault(item => item.Index == source.Index);
+                var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, token, imageSource);
                 if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); pdfResults[hash] = result.Suggestions; }
                 else message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }

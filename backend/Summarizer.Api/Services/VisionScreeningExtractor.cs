@@ -14,8 +14,9 @@ public sealed class VisionScreeningExtractor(
     IConfiguration configuration,
     ILogger<VisionScreeningExtractor> logger)
 {
-    private const int MaximumPages = 100;
-    private const int MaximumImageBytes = 80 * 1024 * 1024;
+    // Supports long multi-document PDFs such as 189-page case files while bounding image memory.
+    private const int MaximumPages = 250;
+    private const int MaximumImageBytes = 192 * 1024 * 1024;
     private const int BolDetectionBatchSize = 6;
     private const int SharedContextPageCount = 6;
     private static readonly HashSet<string> SharedHeadingNames = new(StringComparer.Ordinal)
@@ -126,7 +127,8 @@ public sealed class VisionScreeningExtractor(
         IReadOnlyCollection<TemplateRowDefinition> templateRows,
         ScreeningSource source,
         ProviderSettings settings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ScannedScreeningSource? imageSource = null)
     {
         if (string.IsNullOrWhiteSpace(source.Text))
             return new VisionScreeningOutcome([], "The PDF did not contain readable text for BOL extraction.");
@@ -186,7 +188,59 @@ public sealed class VisionScreeningExtractor(
                 return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, entityName, entityType, source.Name, pageNumber, Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, bolIndex);
             }));
         }
+        if (imageSource is not null)
+            await ExtractCarrierLogoTextFromImagesAsync(templateRows, source, imageSource, settings, segments.Segments, suggestions, cancellationToken);
+
         return new VisionScreeningOutcome(ApplySharedRows(suggestions, sharedRows, shared.Values, source.Index, source.Name, segments.Segments.Count), null);
+    }
+
+    private async Task ExtractCarrierLogoTextFromImagesAsync(
+        IReadOnlyCollection<TemplateRowDefinition> templateRows, ScreeningSource source,
+        ScannedScreeningSource imageSource, ProviderSettings settings,
+        IReadOnlyList<IReadOnlyList<int>> bolSegments, List<SuggestedScreeningRow> suggestions,
+        CancellationToken cancellationToken)
+    {
+        var logoRows = templateRows.Where(row => NormalizeHeading(row.Heading) == "CARRIERLOGOTEXT").ToArray();
+        if (logoRows.Length == 0) return;
+
+        var rendered = await ExtractPageImages([imageSource], cancellationToken);
+        if (rendered.ConfigurationMessage is not null)
+        {
+            logger.LogWarning("Carrier logo text image inspection was skipped for {Document}: {Message}", source.Name, rendered.ConfigurationMessage);
+            return;
+        }
+
+        var imagesByPage = rendered.Pages.ToDictionary(page => page.PageNumber);
+        foreach (var logoRow in logoRows)
+        foreach (var (bolPages, index) in bolSegments.Select((pages, index) => (pages, index)))
+        {
+            var firstPage = bolPages.FirstOrDefault();
+            if (firstPage == 0 || !imagesByPage.TryGetValue(firstPage, out var pageImage)) continue;
+            var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
+                BuildCarrierLogoTextPrompt(logoRow, source.Name, index + 1, firstPage), [pageImage.Image], cancellationToken);
+            if (result.RequiresConfiguration)
+            {
+                logger.LogWarning("Carrier logo text image inspection could not run for {Document}, BOL {Bol}: {Message}", source.Name, index + 1, result.Content);
+                continue;
+            }
+
+            var value = ParseValues(result.Content).FirstOrDefault(item => item.TemplateRowNumber == logoRow.RowNumber);
+            var entityName = value?.EntityName?.Trim();
+            var existingIndex = suggestions.FindIndex(item => item.BolIndex == index + 1 && item.TemplateRowNumber == logoRow.RowNumber);
+            if (string.IsNullOrWhiteSpace(entityName))
+            {
+                var missing = new SuggestedScreeningRow(source.Index, logoRow.Heading, logoRow.RowNumber, null, null, source.Name, firstPage, 0m, "not-found", BolIndex: index + 1);
+                if (existingIndex >= 0) suggestions[existingIndex] = missing; else suggestions.Add(missing);
+                continue;
+            }
+
+            var entityType = NormalizeEntityType(value?.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(logoRow.Heading);
+            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Name*"] = entityName, ["Entity Type*"] = entityType };
+            var found = new SuggestedScreeningRow(source.Index, logoRow.Heading, logoRow.RowNumber, entityName, entityType, source.Name,
+                value?.SourcePageNumber is int reported && bolPages.Contains(reported) ? reported : firstPage,
+                Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, index + 1);
+            if (existingIndex >= 0) suggestions[existingIndex] = found; else suggestions.Add(found);
+        }
     }
 
     private async Task<(IReadOnlyDictionary<int, VisionRowValue> Values, string? ConfigurationMessage)> ExtractSharedRowsFromImagesAsync(
@@ -633,6 +687,9 @@ public sealed class VisionScreeningExtractor(
             $"The image is page {pageNumber} of {sourceName}. It may contain one or several separate Bills of Lading (BOLs).",
             "Extract each BOL separately in visual reading order. For every BOL, return the visible value for each requested template heading. Do not combine values across BOLs or invent missing values.",
             "For SHIPPER'S COUNTRY, read the country from the shipper's address when it is shown there, and return only the country name.",
+            "For CARRIER NAME, first look anywhere on this BOL page for an explicit, clearly labeled 'CARRIER:' entry and return the name immediately following that label (for example, 'CARRIER: Dai ChengDu Ocean Shipping Company Limited'). This labeled carrier takes priority over the logo and lower agent/signature block. Only if there is no such labeled carrier, use the lower agent/signature block: prefer a distinct shipping agency or branch acting as agent; otherwise use a legal carrier company named before 'doing business as'; use the trade name only if neither is stated. Do not use the vessel, shipper, or consignee.",
+            "For SIGNATURE, return the printed individual name in the BOL signature section, especially the name after wording such as 'AS AGENT FOR CAPT'. Do not return a company stamp, the words 'AS AGENT', or an unreadable handwritten signature. Include the printed title 'CAPT' when it appears with the person's name.",
+            "For CARRIER LOGO TEXT, read the exact brand/name printed in the logo or masthead at the top of this BOL page, including stylized text. This is a separate field from CARRIER NAME and VESSEL; do not substitute a vessel name.",
             "Return JSON only in this shape:",
             "{\"rows\":[{\"bolIndex\":1,\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
             "Use bolIndex 1, 2, 3... in the order the BOLs appear. Repeat each templateRowNumber for every BOL where the heading is visible.",
@@ -657,6 +714,9 @@ public sealed class VisionScreeningExtractor(
             "- Return one object for every requested row where the entity name is visible.",
             "- Return only entityName and entityTypeCode. Do not return fields or any other document data.",
             "- For SHIPPER'S COUNTRY, extract the country shown in the shipper's address and return only the country name, not the full address.",
+            "- For CARRIER NAME, first use an explicit, clearly labeled 'CARRIER:' entry anywhere on this BOL page and copy the name following it (for example 'CARRIER: Dai ChengDu Ocean Shipping Company Limited'). This takes priority over the logo and signature block. If there is no labeled carrier, inspect the lower agent/signature block: use the full distinct agency/branch named as agent when present; otherwise use the legal carrier company before 'doing business as'; use the trade name only if no agency or legal carrier company is named. Do not return the vessel, shipper, or consignee.",
+            "- For SIGNATURE, return the printed person's name in the BOL signature section, such as the name after 'AS AGENT FOR CAPT'. Include the printed 'CAPT' title when present. Do not return a company stamp, 'AS AGENT', or a handwritten mark as the value.",
+            "- For CARRIER LOGO TEXT, extract the exact brand/name printed in the logo or masthead at the top of this BOL page image. It is separate from CARRIER NAME and VESSEL.",
             "- Never use information outside the scanned images.",
             string.Empty,
             "Requested template rows:",
@@ -684,8 +744,18 @@ public sealed class VisionScreeningExtractor(
             "Return at most one object per requested template row. sourcePageNumber must be a page from the supplied list.",
             "Return only entity names and type codes. Do not put addresses, identifiers, or other details in entityName.",
             "For SHIPPER'S COUNTRY, extract the country named in the shipper's address and return only the country name.",
+            "For CARRIER NAME, first use any explicit, clearly labeled 'CARRIER:' entry on this BOL and return the value immediately after the label. It takes priority over the logo and lower agent/signature block. If there is no labeled carrier, use the lower agent/signature block: prefer a distinct agency/branch named as agent, otherwise the legal carrier company before 'doing business as', and use the trade name only if neither is named. Never use the vessel, shipper, or consignee.",
+            "For SIGNATURE, use the printed person's name in the BOL signature section, especially after 'AS AGENT FOR CAPT'. Include 'CAPT' if printed. Exclude company stamps, 'AS AGENT', and handwritten marks.",
             "Requested template headings:",
             string.Join(Environment.NewLine, rows.Select(row => $"- templateRowNumber {row.RowNumber}: {row.Heading}"))
+        ]);
+
+    private static string BuildCarrierLogoTextPrompt(TemplateRowDefinition row, string sourceName, int bolIndex, int pageNumber) =>
+        string.Join(Environment.NewLine,
+        [
+            $"Inspect the image of page {pageNumber} from {sourceName}. It is the first page of BOL {bolIndex}.",
+            "Read the exact brand/name printed as a logo or masthead at the top of this BOL page, including text embedded in a graphic. Do not return the vessel, voyage, shipper, consignee, or a different carrier field. This value belongs only to this BOL.",
+            $"Return JSON only: {{\"rows\":[{{\"templateRowNumber\":{row.RowNumber},\"entityName\":\"exact visible logo text\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":{pageNumber},\"confidence\":0.95}}]}}. If unreadable, return an empty entityName."
         ]);
 
     private static string BuildSharedPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, IEnumerable<int> pageNumbers, bool openingPages = false) =>

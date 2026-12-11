@@ -61,6 +61,12 @@ public sealed class AzureDocumentIntelligenceService(
                     ? $"DIRECTOR distinct person #{++directorOccurrence} in order of appearance"
                     : normalizedHeading == "LOCALINVOICEBILLTO"
                         ? "LOCAL INVOICE BILL TO: company named in the invoice's To or Bill To section; return company name only"
+                    : normalizedHeading == "CARRIERNAME"
+                        ? "CARRIER NAME: first look anywhere on this BOL page for an explicit, clearly labeled CARRIER: entry; return the name immediately following it (for example Dai ChengDu Ocean Shipping Company Limited). This takes priority over the logo and signature block. If there is no labeled carrier, use the lower agent/signature block: prefer a distinct agency/branch named as agent, otherwise the legal carrier company before 'doing business as', and use the trade name only if neither is named. Do not use the vessel, shipper, or consignee"
+                    : normalizedHeading == "CARRIERLOGOTEXT"
+                        ? "CARRIER LOGO TEXT: exact brand/name visibly printed in the logo or masthead at the top of this BOL page, including stylized or graphic text; separate from vessel, voyage, shipper, consignee, and CARRIER NAME"
+                    : normalizedHeading == "SIGNATURE"
+                        ? "SIGNATURE: printed individual person's name in the BOL signature section, especially after wording such as AS AGENT FOR CAPT; include the printed CAPT title; do not return the company stamp, AS AGENT label, or handwritten signature mark"
                     : normalizedHeading == "SHIPPERSCOUNTRY"
                         ? "SHIPPER'S COUNTRY: country stated in the shipper's address; return country only"
                         : row.Heading;
