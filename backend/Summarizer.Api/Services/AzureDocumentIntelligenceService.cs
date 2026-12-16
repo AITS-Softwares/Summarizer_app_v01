@@ -17,6 +17,8 @@ public sealed class AzureDocumentIntelligenceService(
 {
     private const string ApiVersion = "2024-11-30";
     private const int SharedContextPageCount = 6;
+    // Query-fields may otherwise favour the prominent stamp or signing agent over the named carrier.
+    private const string CarrierNameQuery = "CARRIER NAME: copy the legal carrier explicitly identified by CARRIER:, CARRIER NAME:, or wording such as on behalf of the Carrier <name>. This has priority over every other company. A company identified by by agent, as agent, for, signed by, a stamp, or a signature block is an agent/signatory and must never be returned as the carrier. If no carrier is explicitly named, use the exact carrier masthead/logo only when unambiguous; otherwise return empty. Do not use vessel, shipper, consignee, freight forwarder, or agent. Example: Signed on behalf of the Carrier MSC Mediterranean Shipping Company S.A. by As Agent For PT Acintya Global Logistik means MSC Mediterranean Shipping Company S.A., never PT Acintya Global Logistik";
     private static readonly HashSet<string> SharedHeadingNames = new(StringComparer.Ordinal)
     {
         "REMITTERSNAME", "BENEFICIARYSNAME", "DIRECTOR", "LOCALINVOICEBILLTO",
@@ -62,7 +64,7 @@ public sealed class AzureDocumentIntelligenceService(
                     : normalizedHeading == "LOCALINVOICEBILLTO"
                         ? "LOCAL INVOICE BILL TO: company named in the invoice's To or Bill To section; return company name only"
                     : normalizedHeading == "CARRIERNAME"
-                        ? "CARRIER NAME: first look anywhere on this BOL page for an explicit, clearly labeled CARRIER: entry; return the name immediately following it (for example Dai ChengDu Ocean Shipping Company Limited). This takes priority over the logo and signature block. If there is no labeled carrier, use the lower agent/signature block: prefer a distinct agency/branch named as agent, otherwise the legal carrier company before 'doing business as', and use the trade name only if neither is named. Do not use the vessel, shipper, or consignee"
+                        ? CarrierNameQuery
                     : normalizedHeading == "CARRIERLOGOTEXT"
                         ? "CARRIER LOGO TEXT: exact brand/name visibly printed in the logo or masthead at the top of this BOL page, including stylized or graphic text; separate from vessel, voyage, shipper, consignee, and CARRIER NAME"
                     : normalizedHeading == "SIGNATURE"

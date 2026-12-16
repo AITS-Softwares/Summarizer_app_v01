@@ -19,6 +19,8 @@ public sealed class VisionScreeningExtractor(
     private const int MaximumImageBytes = 192 * 1024 * 1024;
     private const int BolDetectionBatchSize = 6;
     private const int SharedContextPageCount = 6;
+    // This is deliberately strict: agents and stamp companies are frequently printed more prominently than the carrier.
+    private const string CarrierNameInstruction = "For CARRIER NAME, copy the legal carrier explicitly identified by 'CARRIER:', 'CARRIER NAME:', or wording such as 'on behalf of the Carrier <name>'. This has priority over every other company. A company identified by 'by agent', 'as agent', 'for', 'signed by', a stamp, or a signature block is an agent/signatory and must never be returned as the carrier. If no carrier is explicitly named, use the exact carrier masthead/logo only when it is unambiguous; otherwise return an empty value. Do not use the vessel, shipper, consignee, freight forwarder, or agent. Example: 'Signed on behalf of the Carrier MSC Mediterranean Shipping Company S.A. by As Agent For PT Acintya Global Logistik' means CARRIER NAME is 'MSC Mediterranean Shipping Company S.A.', never 'PT Acintya Global Logistik'.";
     private static readonly HashSet<string> SharedHeadingNames = new(StringComparer.Ordinal)
     {
         "REMITTERSNAME", "BENEFICIARYSNAME", "DIRECTOR", "LOCALINVOICEBILLTO",
@@ -687,7 +689,7 @@ public sealed class VisionScreeningExtractor(
             $"The image is page {pageNumber} of {sourceName}. It may contain one or several separate Bills of Lading (BOLs).",
             "Extract each BOL separately in visual reading order. For every BOL, return the visible value for each requested template heading. Do not combine values across BOLs or invent missing values.",
             "For SHIPPER'S COUNTRY, read the country from the shipper's address when it is shown there, and return only the country name.",
-            "For CARRIER NAME, first look anywhere on this BOL page for an explicit, clearly labeled 'CARRIER:' entry and return the name immediately following that label (for example, 'CARRIER: Dai ChengDu Ocean Shipping Company Limited'). This labeled carrier takes priority over the logo and lower agent/signature block. Only if there is no such labeled carrier, use the lower agent/signature block: prefer a distinct shipping agency or branch acting as agent; otherwise use a legal carrier company named before 'doing business as'; use the trade name only if neither is stated. Do not use the vessel, shipper, or consignee.",
+            CarrierNameInstruction,
             "For SIGNATURE, return the printed individual name in the BOL signature section, especially the name after wording such as 'AS AGENT FOR CAPT'. Do not return a company stamp, the words 'AS AGENT', or an unreadable handwritten signature. Include the printed title 'CAPT' when it appears with the person's name.",
             "For CARRIER LOGO TEXT, read the exact brand/name printed in the logo or masthead at the top of this BOL page, including stylized text. This is a separate field from CARRIER NAME and VESSEL; do not substitute a vessel name.",
             "Return JSON only in this shape:",
@@ -714,7 +716,7 @@ public sealed class VisionScreeningExtractor(
             "- Return one object for every requested row where the entity name is visible.",
             "- Return only entityName and entityTypeCode. Do not return fields or any other document data.",
             "- For SHIPPER'S COUNTRY, extract the country shown in the shipper's address and return only the country name, not the full address.",
-            "- For CARRIER NAME, first use an explicit, clearly labeled 'CARRIER:' entry anywhere on this BOL page and copy the name following it (for example 'CARRIER: Dai ChengDu Ocean Shipping Company Limited'). This takes priority over the logo and signature block. If there is no labeled carrier, inspect the lower agent/signature block: use the full distinct agency/branch named as agent when present; otherwise use the legal carrier company before 'doing business as'; use the trade name only if no agency or legal carrier company is named. Do not return the vessel, shipper, or consignee.",
+            $"- {CarrierNameInstruction}",
             "- For SIGNATURE, return the printed person's name in the BOL signature section, such as the name after 'AS AGENT FOR CAPT'. Include the printed 'CAPT' title when present. Do not return a company stamp, 'AS AGENT', or a handwritten mark as the value.",
             "- For CARRIER LOGO TEXT, extract the exact brand/name printed in the logo or masthead at the top of this BOL page image. It is separate from CARRIER NAME and VESSEL.",
             "- Never use information outside the scanned images.",
@@ -744,7 +746,7 @@ public sealed class VisionScreeningExtractor(
             "Return at most one object per requested template row. sourcePageNumber must be a page from the supplied list.",
             "Return only entity names and type codes. Do not put addresses, identifiers, or other details in entityName.",
             "For SHIPPER'S COUNTRY, extract the country named in the shipper's address and return only the country name.",
-            "For CARRIER NAME, first use any explicit, clearly labeled 'CARRIER:' entry on this BOL and return the value immediately after the label. It takes priority over the logo and lower agent/signature block. If there is no labeled carrier, use the lower agent/signature block: prefer a distinct agency/branch named as agent, otherwise the legal carrier company before 'doing business as', and use the trade name only if neither is named. Never use the vessel, shipper, or consignee.",
+            CarrierNameInstruction,
             "For SIGNATURE, use the printed person's name in the BOL signature section, especially after 'AS AGENT FOR CAPT'. Include 'CAPT' if printed. Exclude company stamps, 'AS AGENT', and handwritten marks.",
             "Requested template headings:",
             string.Join(Environment.NewLine, rows.Select(row => $"- templateRowNumber {row.RowNumber}: {row.Heading}"))
