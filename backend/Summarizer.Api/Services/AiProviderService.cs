@@ -292,7 +292,9 @@ public sealed class AiProviderService(
                 new { role = "system", content = "You extract factual data from scanned business documents. Follow the user task exactly and never invent values." },
                 new { role = "user", content }
             },
-            temperature = 0
+            temperature = 0,
+            // Vision extraction returns compact JSON only; this safely bounds cost and latency.
+            max_tokens = 2048
         };
 
         using var response = await client.PostAsync(GetApiEndpoint(settings), JsonContent.Create(body), cancellationToken);
@@ -330,7 +332,8 @@ public sealed class AiProviderService(
         var body = new
         {
             model = settings.ApiModel,
-            max_tokens = 4096,
+            // OCR extraction returns compact JSON; 2K is sufficient for a 20-field batch and limits cost.
+            max_tokens = 2048,
             system = "You extract factual data from scanned business documents. Follow the user task exactly and never invent values.",
             messages = new[] { new { role = "user", content } },
             temperature = 0

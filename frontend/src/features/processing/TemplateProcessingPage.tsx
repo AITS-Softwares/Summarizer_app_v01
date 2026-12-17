@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes } from 'react'
-import { Download, FileSpreadsheet, FileUp, FolderUp, LoaderCircle, Play, ShieldCheck, Upload, XCircle } from 'lucide-react'
+import { CheckCircle2, Download, FileSpreadsheet, FileUp, FolderUp, LoaderCircle, Play, ShieldCheck, Upload, XCircle } from 'lucide-react'
 import { api } from '../../services/api'
 import type { CurrentUser, ScreeningRun, ScreeningTemplate } from '../../types'
 import { fileDisplayName, fileIdentity } from '../../utils/documents'
@@ -16,6 +16,8 @@ export function TemplateProcessingPage({ user, onNotice }: TemplateProcessingPag
   const [runs, setRuns] = useState<ScreeningRun[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isProcessing, setIsProcessing] = useState(false)
+  const [processingProgress, setProcessingProgress] = useState(0)
+  const [processingStage, setProcessingStage] = useState('')
   const [sourceFilter, setSourceFilter] = useState('all')
   const [error, setError] = useState<string | null>(null)
   const templateInputRef = useRef<HTMLInputElement>(null)
@@ -30,6 +32,24 @@ export function TemplateProcessingPage({ user, onNotice }: TemplateProcessingPag
   }
   useEffect(() => { void loadTemplates() }, [])
   useEffect(() => { let current = true; void api.screeningRuns().then((items) => { if (current) setRuns(items) }).catch((cause) => { if (current) setError(cause instanceof Error ? cause.message : 'Could not load processing runs.') }); return () => { current = false } }, [])
+  useEffect(() => {
+    if (!isProcessing) return
+    const stages = [
+      ['Uploading source files securely…', 18],
+      ['Reading document pages…', 38],
+      ['Identifying Bills of Lading…', 58],
+      ['Extracting template fields…', 78],
+      ['Preparing rows for review…', 90],
+    ] as const
+    let position = 0
+    const advance = () => {
+      const [stage, progress] = stages[Math.min(position, stages.length - 1)]
+      setProcessingStage(stage); setProcessingProgress(progress); position += 1
+    }
+    advance()
+    const timer = window.setInterval(advance, 5000)
+    return () => window.clearInterval(timer)
+  }, [isProcessing])
 
   const registerTemplate = async () => {
     if (!templateFile) return
@@ -54,14 +74,15 @@ export function TemplateProcessingPage({ user, onNotice }: TemplateProcessingPag
   const process = async () => {
     if (!activeTemplate || sourceFiles.length === 0) return
     try {
-      setIsProcessing(true); setError(null)
+      setProcessingProgress(5); setProcessingStage('Preparing secure processing…'); setIsProcessing(true); setError(null)
       const created = await api.createScreeningRun(activeTemplate.id, sourceFiles)
+      setProcessingProgress(100); setProcessingStage('Processing complete')
       setRun(created)
       setRuns((current) => [created, ...current])
       setSourceFilter('all')
       onNotice(`Processed ${created.sourceFiles.length} source file${created.sourceFiles.length === 1 ? '' : 's'} into ${created.rows.length} template rows.`)
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not process the documents.') }
-    finally { setIsProcessing(false) }
+    finally { setIsProcessing(false); setProcessingStage(''); setProcessingProgress(0) }
   }
 
   const exportWorkbook = async () => {
@@ -98,7 +119,9 @@ export function TemplateProcessingPage({ user, onNotice }: TemplateProcessingPag
   const canExport = !!run && canProcess
   const visibleRows = run?.rows.filter((row) => sourceFilter === 'all' || row.sourceFileIndex === Number(sourceFilter)) ?? []
 
-  return <div className="min-h-0 flex-1 overflow-y-auto bg-[#f6f0e6] p-4 sm:p-8"><div className="mx-auto max-w-6xl space-y-5">
+  return <div className="min-h-0 flex-1 overflow-y-auto bg-[#f6f0e6] p-4 sm:p-8">
+    {isProcessing && processingStage && <div className="fixed inset-0 z-50 grid place-items-center bg-[#1e160dcc] p-4 backdrop-blur-sm" role="status" aria-live="polite"><div className="w-full max-w-md rounded-3xl border border-[#6b522b] bg-[#fffdf8] p-6 shadow-2xl"><div className="flex items-start gap-4"><div className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#fff0c9] text-[#a46c18]"><LoaderCircle className="animate-spin" size={24} /></div><div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#a87524]">Processing securely</p><h2 className="mt-1 text-lg font-bold text-[#352512]">Your documents are being prepared</h2><p className="mt-2 text-sm text-[#756047]">{processingStage}</p></div></div><div className="mt-6 h-2 overflow-hidden rounded-full bg-[#eee2cf]"><div className="h-full rounded-full bg-gradient-to-r from-[#b97620] via-[#e4ae42] to-[#f4ce71] transition-all duration-700 ease-out" style={{ width: `${processingProgress}%` }} /></div><div className="mt-3 flex items-center justify-between text-xs"><span className="font-semibold text-[#6f5739]">This can take a few minutes for scanned PDFs.</span><span className="font-bold text-[#9a651b]">{processingProgress}%</span></div><div className="mt-5 flex items-center gap-2 rounded-xl bg-[#f8f0e4] px-3 py-2 text-xs text-[#806746]"><CheckCircle2 size={15} className="text-[#a46c18]" />Please keep this window open until processing finishes.</div></div></div>}
+    <div className="mx-auto max-w-6xl space-y-5">
     <section className="overflow-hidden rounded-[22px] bg-[#231b13] text-[#fffdf8] shadow-[0_18px_44px_rgba(42,27,11,0.2)]"><div className="border-b border-[#58411f] px-5 py-4 sm:px-7"><p className="text-[10px] font-bold uppercase tracking-[0.17em] text-[#dca94e]">Controlled client workflow</p></div><div className="flex flex-col gap-5 px-5 py-6 sm:px-7 lg:flex-row lg:items-center lg:justify-between"><div className="flex items-center gap-3"><div className="grid h-11 w-11 place-items-center rounded-xl bg-[#e4ae42] text-[#21180e]"><ShieldCheck size={21} /></div><div><h2 className="text-xl font-bold tracking-tight">Template processing</h2><p className="mt-1 text-xs text-[#cfbea4]">Process every uploaded source file against one controlled XLSX template.</p></div></div>{activeTemplate && <div className="rounded-xl border border-[#5b4525] bg-[#2e2418] px-4 py-3 text-xs"><div className="font-bold text-[#f4c767]">{activeTemplate.name} {activeTemplate.version}</div><div className="mt-1 text-[#c9b99e]">{activeTemplate.rowCount} template rows per source file</div></div>}</div></section>
 
     {!activeTemplate && !isLoading && !canRegisterTemplate && <p className="rounded-xl border border-[#e0b9ac] bg-[#fff2ef] px-4 py-3 text-xs font-medium text-[#95463b]">No processing template is active. Ask a processing administrator to register one.</p>}

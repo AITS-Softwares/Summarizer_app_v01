@@ -18,6 +18,9 @@ public sealed class VisionScreeningExtractor(
     private const int MaximumPages = 250;
     private const int MaximumImageBytes = 192 * 1024 * 1024;
     private const int BolDetectionBatchSize = 6;
+    // One image set is attached to every batch. Twenty fields matches the Azure query-field batch size
+    // and avoids re-sending the same scanned pages for an unnecessary fourth request on normal templates.
+    private const int ExtractionFieldBatchSize = 20;
     private const int SharedContextPageCount = 6;
     // This is deliberately strict: agents and stamp companies are frequently printed more prominently than the carrier.
     private const string CarrierNameInstruction = "For CARRIER NAME, copy the legal carrier explicitly identified by 'CARRIER:', 'CARRIER NAME:', or wording such as 'on behalf of the Carrier <name>'. This has priority over every other company. A company identified by 'by agent', 'as agent', 'for', 'signed by', a stamp, or a signature block is an agent/signatory and must never be returned as the carrier. If no carrier is explicitly named, use the exact carrier masthead/logo only when it is unambiguous; otherwise return an empty value. Do not use the vessel, shipper, consignee, freight forwarder, or agent. Example: 'Signed on behalf of the Carrier MSC Mediterranean Shipping Company S.A. by As Agent For PT Acintya Global Logistik' means CARRIER NAME is 'MSC Mediterranean Shipping Company S.A.', never 'PT Acintya Global Logistik'.";
@@ -494,7 +497,7 @@ public sealed class VisionScreeningExtractor(
         var images = bolPages.Select(page => page.Image).ToArray();
         var pageNumbers = bolPages.Select(page => page.PageNumber).ToArray();
         var values = new List<VisionRowValue>();
-        foreach (var rowBatch in templateRows.Chunk(15))
+        foreach (var rowBatch in templateRows.Chunk(ExtractionFieldBatchSize))
         {
             var result = await aiProviderService.AnalyzeImagesAsync(
                 settings,
