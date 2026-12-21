@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using Summarizer.Api.Models;
@@ -82,11 +83,14 @@ public sealed class AiProviderService(
 
         try
         {
-            return provider.Equals("local", StringComparison.OrdinalIgnoreCase)
+            var stopwatch = Stopwatch.StartNew();
+            var result = provider.Equals("local", StringComparison.OrdinalIgnoreCase)
                 ? await CallOllamaAsync(settings, prompt, documentContext, cancellationToken)
                 : IsAnthropic(settings)
                     ? await CallAnthropicAsync(settings, prompt, documentContext, cancellationToken)
                     : await CallOpenAiCompatibleAsync(settings, prompt, documentContext, cancellationToken);
+            logger.LogInformation("AI text extraction completed in {ElapsedMilliseconds} ms. Provider {Provider}; prompt {PromptCharacters} characters; context {ContextCharacters} characters; response {ResponseCharacters} characters.", stopwatch.ElapsedMilliseconds, provider, prompt.Length, documentContext.Length, result.Content.Length);
+            return result;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -121,11 +125,14 @@ public sealed class AiProviderService(
 
         try
         {
-            return provider.Equals("local", StringComparison.OrdinalIgnoreCase)
+            var stopwatch = Stopwatch.StartNew();
+            var result = provider.Equals("local", StringComparison.OrdinalIgnoreCase)
                 ? await CallOllamaVisionAsync(settings, prompt, images, cancellationToken)
                 : IsAnthropic(settings)
                     ? await CallAnthropicVisionAsync(settings, prompt, images, cancellationToken)
                     : await CallOpenAiCompatibleVisionAsync(settings, prompt, images, cancellationToken);
+            logger.LogInformation("AI vision extraction completed in {ElapsedMilliseconds} ms. Provider {Provider}; pages {PageCount}; prompt {PromptCharacters} characters; image payload {ImageBytes} bytes; response {ResponseCharacters} characters.", stopwatch.ElapsedMilliseconds, provider, images.Count, prompt.Length, images.Sum(image => image.Base64Data.Length * 3L / 4L), result.Content.Length);
+            return result;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

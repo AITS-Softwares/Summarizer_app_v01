@@ -33,6 +33,11 @@ public sealed class VisionScreeningExtractor(
     {
         "DIRECTOR", "NAMEOFTHEPROPRIETORSHIPFIRM", "NAMEOFSIGNATORYCA"
     };
+    private static readonly HashSet<string> StampBlockHeadingNames = new(StringComparer.Ordinal)
+    {
+        "CARRIERAGENT", "SHIPPINGAGENT", "AGENTNAME", "STAMPORGANISATION", "STAMPORGANIZATION",
+        "SIGNATURE", "SIGNATORY", "SIGNATORYNAME", "AUTHORIZEDSIGNATORY"
+    };
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private static readonly Regex PageMarkerPattern = new(@"(?m)^--- Page (?<page>\d+) ---\s*(?:\r?\n|$)", RegexOptions.Compiled);
 
@@ -189,7 +194,7 @@ public sealed class VisionScreeningExtractor(
                     return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, null, null, source.Name, pageNumber, 0m, "not-found", BolIndex: bolIndex);
 
                 var entityType = NormalizeEntityType(value?.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(row.Heading);
-                var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Name*"] = entityName, ["Entity Type*"] = entityType };
+                var fields = CreateFields(entityName, entityType, value?.Fields);
                 return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, entityName, entityType, source.Name, pageNumber, Math.Clamp(value?.Confidence ?? 0.7m, 0m, 1m), "needs-review", fields, bolIndex);
             }));
         }
@@ -536,11 +541,7 @@ public sealed class VisionScreeningExtractor(
 
             var entityType = NormalizeEntityType(value.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(templateRow.Heading);
             int? pageNumber = value.SourcePageNumber is int reported && pageNumbers.Contains(reported) ? reported : null;
-            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["Name*"] = entityName,
-                ["Entity Type*"] = entityType
-            };
+            var fields = CreateFields(entityName, entityType, value.Fields);
             return new SuggestedScreeningRow(
                 source.Index,
                 templateRow.Heading,
@@ -553,8 +554,46 @@ public sealed class VisionScreeningExtractor(
                 "needs-review",
                 fields,
                 bolIndex);
-        }).ToArray();
+        }).ToList();
+        var stampValues = await ExtractStampBlockFieldsAsync(templateRows, source, settings, bolPages, bolIndex, cancellationToken);
+        foreach (var stampValue in stampValues)
+        {
+            var existingIndex = suggestions.FindIndex(item => item.TemplateRowNumber == stampValue.TemplateRowNumber);
+            if (existingIndex >= 0) suggestions[existingIndex] = stampValue;
+        }
         return new VisionScreeningOutcome(suggestions, null);
+    }
+
+    private async Task<IReadOnlyCollection<SuggestedScreeningRow>> ExtractStampBlockFieldsAsync(
+        IReadOnlyCollection<TemplateRowDefinition> templateRows, ScannedScreeningSource source, ProviderSettings settings,
+        IReadOnlyList<PageImage> bolPages, int bolIndex, CancellationToken cancellationToken)
+    {
+        var requestedRows = templateRows.Where(row => StampBlockHeadingNames.Contains(NormalizeHeading(row.Heading))).ToArray();
+        if (requestedRows.Length == 0 || bolPages.Count == 0) return [];
+
+        // The signature/stamp is normally on the first BOL page. Sending only that image keeps this focused call low-cost.
+        var page = bolPages[0];
+        var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
+            BuildStampBlockPrompt(requestedRows, source.Name, bolIndex, page.PageNumber), [page.Image], cancellationToken);
+        if (result.RequiresConfiguration)
+        {
+            logger.LogWarning("Stamp block extraction could not run for {Document}, BOL {Bol}: {Reason}", source.Name, bolIndex, result.Content);
+            return [];
+        }
+
+        var values = ParseValues(result.Content)
+            .Where(value => requestedRows.Any(row => row.RowNumber == value.TemplateRowNumber))
+            .GroupBy(value => value.TemplateRowNumber)
+            .Select(group => group.First())
+            .ToArray();
+        return values.Where(value => !string.IsNullOrWhiteSpace(value.EntityName)).Select(value =>
+        {
+            var row = requestedRows.First(item => item.RowNumber == value.TemplateRowNumber);
+            var name = value.EntityName!.Trim();
+            var type = NormalizeEntityType(value.EntityTypeCode) ?? ScreeningProcessorService.InferEntityType(row.Heading);
+            return new SuggestedScreeningRow(source.Index, row.Heading, row.RowNumber, name, type, source.Name, page.PageNumber,
+                Math.Clamp(value.Confidence ?? 0.7m, 0m, 1m), "needs-review", CreateFields(name, type, value.Fields), bolIndex);
+        }).ToArray();
     }
 
     private async Task<(IReadOnlyList<PageImage> Pages, string? ConfigurationMessage)> ExtractPageImages(IReadOnlyCollection<ScannedScreeningSource> sources, CancellationToken cancellationToken)
@@ -711,13 +750,13 @@ public sealed class VisionScreeningExtractor(
             $"The images are PDF pages {string.Join(", ", pageNumbers)}, in that order. Together they are one single Bill of Lading. Report sourcePageNumber as the PDF page number from this list.",
             string.Empty,
             "Return JSON only, with this exact shape:",
-            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourceFileName\":\"source.pdf\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
+            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"fields\":{\"Alternate Name(s)\":\"visible former or alias name\",\"Country Location\":\"visible country\"},\"sourceFileName\":\"source.pdf\",\"sourcePageNumber\":1,\"confidence\":0.95}]}",
             string.Empty,
             "Type codes: I = individual, O = organisation, V = vessel, U = location or country.",
             "Rules:",
             "- Return at most one object for each requested template row number.",
             "- Return one object for every requested row where the entity name is visible.",
-            "- Return only entityName and entityTypeCode. Do not return fields or any other document data.",
+            "- Use entityName for the requested heading. In optional fields, return additional visible values only when their exact output-column header is known, such as Alternate Name(s), Country Location, Place of Birth, Citizenship, Registered Country, or Identification Number(s). Preserve all explicitly printed former names/aliases in Alternate Name(s), separated by semicolons. Do not put unrelated parties into another entity's fields.",
             "- For SHIPPER'S COUNTRY, extract the country shown in the shipper's address and return only the country name, not the full address.",
             $"- {CarrierNameInstruction}",
             "- For SIGNATURE, return the printed person's name in the BOL signature section, such as the name after 'AS AGENT FOR CAPT'. Include the printed 'CAPT' title when present. Do not return a company stamp, 'AS AGENT', or a handwritten mark as the value.",
@@ -745,9 +784,9 @@ public sealed class VisionScreeningExtractor(
             $"Extract entities only from BOL {bolIndex} in the PDF named {sourceName}. The supplied text contains only pages {string.Join(", ", pageNumbers)} already identified as belonging to this one BOL.",
             "One BOL may span multiple pages. Extract the visible value for each requested template heading from this BOL only. Do not search for or combine another BOL, and do not invent missing values.",
             "Return JSON only in this exact shape:",
-            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":7,\"confidence\":0.95}]}",
+            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"fields\":{\"Alternate Name(s)\":\"visible former or alias name\",\"Country Location\":\"visible country\"},\"sourcePageNumber\":7,\"confidence\":0.95}]}",
             "Return at most one object per requested template row. sourcePageNumber must be a page from the supplied list.",
-            "Return only entity names and type codes. Do not put addresses, identifiers, or other details in entityName.",
+            "Return the requested entity in entityName. Put an explicitly printed former/alias name in fields.Alternate Name(s), and a visible country/location in its matching fields key when present; do not combine unrelated parties or full addresses into entityName.",
             "For SHIPPER'S COUNTRY, extract the country named in the shipper's address and return only the country name.",
             CarrierNameInstruction,
             "For SIGNATURE, use the printed person's name in the BOL signature section, especially after 'AS AGENT FOR CAPT'. Include 'CAPT' if printed. Exclude company stamps, 'AS AGENT', and handwritten marks.",
@@ -761,6 +800,17 @@ public sealed class VisionScreeningExtractor(
             $"Inspect the image of page {pageNumber} from {sourceName}. It is the first page of BOL {bolIndex}.",
             "Read the exact brand/name printed as a logo or masthead at the top of this BOL page, including text embedded in a graphic. Do not return the vessel, voyage, shipper, consignee, or a different carrier field. This value belongs only to this BOL.",
             $"Return JSON only: {{\"rows\":[{{\"templateRowNumber\":{row.RowNumber},\"entityName\":\"exact visible logo text\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":{pageNumber},\"confidence\":0.95}}]}}. If unreadable, return an empty entityName."
+        ]);
+
+    private static string BuildStampBlockPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, int bolIndex, int pageNumber) =>
+        string.Join(Environment.NewLine,
+        [
+            $"Inspect only the lower-right signature, stamp, and agency area of page {pageNumber} from BOL {bolIndex} in {sourceName}.",
+            "Extract each requested value exactly as printed. Keep the legal carrier, carrier agent/stamp organisation, and printed signatory distinct. A company following 'by agent', 'as agent', 'for', or shown in a stamp is an agent/stamp organisation, not CARRIER NAME. A handwritten mark alone is not a signatory name.",
+            "Return JSON only:",
+            "{\"rows\":[{\"templateRowNumber\":2,\"entityName\":\"exact visible name\",\"entityTypeCode\":\"O\",\"sourcePageNumber\":7,\"confidence\":0.95}]}",
+            "Requested template rows:",
+            string.Join(Environment.NewLine, rows.Select(row => $"- templateRowNumber {row.RowNumber}: {row.Heading}"))
         ]);
 
     private static string BuildSharedPrompt(IReadOnlyCollection<TemplateRowDefinition> rows, string sourceName, IEnumerable<int> pageNumbers, bool openingPages = false) =>
@@ -783,6 +833,14 @@ public sealed class VisionScreeningExtractor(
     {
         var code = value?.Trim().ToUpperInvariant();
         return code is "I" or "O" or "V" or "U" ? code : null;
+    }
+
+    private static Dictionary<string, string> CreateFields(string name, string type, IReadOnlyDictionary<string, string>? additional)
+    {
+        var fields = additional is null ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : new Dictionary<string, string>(additional, StringComparer.OrdinalIgnoreCase);
+        fields["Name*"] = name;
+        fields["Entity Type*"] = type;
+        return fields;
     }
 
     private static string? ExtractJsonObject(string response)

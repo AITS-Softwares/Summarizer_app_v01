@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -14,7 +15,7 @@ namespace Summarizer.Api.Controllers;
 [ApiController]
 [Route("api/screening")]
 [Authorize(Policy = "ProcessingAdministration")]
-public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor textExtractor, ScreeningProcessorService processor, VisionScreeningExtractor visionExtractor, AzureDocumentIntelligenceService azureDocumentIntelligenceService, IConfiguration config, IWebHostEnvironment environment, AuditService audit) : ControllerBase
+public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor textExtractor, ScreeningProcessorService processor, VisionScreeningExtractor visionExtractor, AzureDocumentIntelligenceService azureDocumentIntelligenceService, IConfiguration config, IWebHostEnvironment environment, AuditService audit, ILogger<ScreeningController> logger, ScreeningRunQueue queue) : ControllerBase
 {
     [HttpGet("templates")]
     public async Task<IReadOnlyCollection<ScreeningTemplateResponse>> GetTemplates(CancellationToken token) =>
@@ -41,6 +42,7 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
     [RequestSizeLimit(100 * 1024 * 1024)]
     public async Task<ActionResult<ScreeningRunResponse>> CreateRun([FromForm] Guid templateId, List<IFormFile> files, CancellationToken token)
     {
+        var runStopwatch = Stopwatch.StartNew();
         var uploaded = files.Where(x => x.Length > 0).ToArray();
         if (uploaded.Length == 0) return BadRequest("Attach at least one source file.");
         var template = await db.ScreeningTemplates.SingleOrDefaultAsync(x => x.Id == templateId && x.IsActive, token);
@@ -63,6 +65,17 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                 if (extraction.Status == "ocr-required") scanned.Add(pdfSource);
             }
         }
+        // Persist and acknowledge the upload before any AI work. The hosted worker continues safely after this request ends.
+        run.SourceFilesJson = JsonSerializer.Serialize(sourceNames);
+        run.Status = "queued";
+        run.ProcessingMessage = "Queued for document processing…";
+        db.ScreeningRuns.Add(run);
+        await db.SaveChangesAsync(token);
+        await audit.RecordAsync("screening.run.queued", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"Template: {template.Name}; sources: {sourceNames.Count}", cancellationToken: token);
+        foreach (var source in run.SourceFiles) await audit.RecordAsync("screening.source.uploaded", targetType: "processing-source-file", targetId: source.Id.ToString(), detail: $"Run: {run.Id}; file: {source.OriginalName}; SHA-256: {source.Sha256}", cancellationToken: token);
+        await queue.EnqueueAsync(run.Id, token);
+        return Accepted(ToResponse(run));
+#pragma warning disable CS0162 // Legacy synchronous path retained temporarily for a safe rollback.
         var templateRows = ScreeningProcessorService.DeserializeRows(template.RowsJson);
         var pdfSourceIndexes = uploaded.Select((file, index) => (file, index))
             .Where(item => Path.GetExtension(item.file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
@@ -88,7 +101,9 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                     suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
                     continue;
                 }
+                var sourceStopwatch = Stopwatch.StartNew();
                 var result = await azureDocumentIntelligenceService.ExtractScreeningAsync(source.StoragePath, source.Index, source.Name, templateRows, settings, token);
+                logger.LogInformation("Screening source {SourceName} completed by Azure in {ElapsedMilliseconds} ms.", source.Name, sourceStopwatch.ElapsedMilliseconds);
                 suggestions.AddRange(result.Suggestions);
                 if (result.ConfigurationMessage is null) pdfResults[hash] = result.Suggestions;
                 if (result.ConfigurationMessage is not null) message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
@@ -105,7 +120,9 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                     continue;
                 }
                 var imageSource = pdfSources.FirstOrDefault(item => item.Index == source.Index);
+                var sourceStopwatch = Stopwatch.StartNew();
                 var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, token, imageSource);
+                logger.LogInformation("Screening source {SourceName} completed by text extraction in {ElapsedMilliseconds} ms.", source.Name, sourceStopwatch.ElapsedMilliseconds);
                 if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); pdfResults[hash] = result.Suggestions; }
                 else message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }
@@ -117,7 +134,9 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                     suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name }));
                     continue;
                 }
+                var sourceStopwatch = Stopwatch.StartNew();
                 var result = await visionExtractor.ExtractAsync(templateRows, source, settings, token);
+                logger.LogInformation("Screening source {SourceName} completed by vision extraction in {ElapsedMilliseconds} ms.", source.Name, sourceStopwatch.ElapsedMilliseconds);
                 if (result.ConfigurationMessage is null) { suggestions.RemoveAll(x => x.SourceFileIndex == source.Index); suggestions.AddRange(result.Suggestions); pdfResults[hash] = result.Suggestions; } else message = string.Join(" ", new[] { message, $"{source.Name}: {result.ConfigurationMessage}" }.Where(value => !string.IsNullOrWhiteSpace(value)));
             }
         }
@@ -127,7 +146,9 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
         db.ScreeningRuns.Add(run); await db.SaveChangesAsync(token);
         await audit.RecordAsync("screening.run.created", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"Template: {template.Name}; sources: {sourceNames.Count}", cancellationToken: token);
         foreach (var source in run.SourceFiles) await audit.RecordAsync("screening.source.uploaded", targetType: "processing-source-file", targetId: source.Id.ToString(), detail: $"Run: {run.Id}; file: {source.OriginalName}; SHA-256: {source.Sha256}", cancellationToken: token);
+        logger.LogInformation("Screening run {RunId} completed in {ElapsedMilliseconds} ms for {SourceCount} source file(s), producing {RowCount} row(s).", run.Id, runStopwatch.ElapsedMilliseconds, sourceNames.Count, run.Rows.Count);
         return Ok(ToResponse(run));
+#pragma warning restore CS0162
     }
 
     [HttpGet("runs")]
@@ -147,7 +168,11 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
     {
         var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).Include(x => x.SourceFiles).SingleOrDefaultAsync(x => x.Id == runId, token); if (run is null) return NotFound();
         var row = run.Rows.SingleOrDefault(x => x.Id == rowId); if (row is null) return NotFound();
-        row.EntityName = string.IsNullOrWhiteSpace(request.EntityName) ? null : request.EntityName.Trim(); row.EntityTypeCode = string.IsNullOrWhiteSpace(request.EntityTypeCode) ? null : request.EntityTypeCode.Trim().ToUpperInvariant(); row.ExtractedFieldsJson = JsonSerializer.Serialize(CreateFields(row.EntityName, row.EntityTypeCode)); row.Status = string.IsNullOrWhiteSpace(request.Status) ? "needs-review" : request.Status; row.UpdatedAtUtc = DateTime.UtcNow; run.UpdatedAtUtc = DateTime.UtcNow;
+        row.EntityName = string.IsNullOrWhiteSpace(request.EntityName) ? null : request.EntityName.Trim(); row.EntityTypeCode = string.IsNullOrWhiteSpace(request.EntityTypeCode) ? null : request.EntityTypeCode.Trim().ToUpperInvariant();
+        var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(row.ExtractedFieldsJson) ?? [];
+        if (row.EntityName is null) fields.Remove("Name*"); else fields["Name*"] = row.EntityName;
+        if (row.EntityTypeCode is null) fields.Remove("Entity Type*"); else fields["Entity Type*"] = row.EntityTypeCode;
+        row.ExtractedFieldsJson = JsonSerializer.Serialize(fields); row.Status = string.IsNullOrWhiteSpace(request.Status) ? "needs-review" : request.Status; row.UpdatedAtUtc = DateTime.UtcNow; run.UpdatedAtUtc = DateTime.UtcNow;
         await db.SaveChangesAsync(token); await audit.RecordAsync("screening.row.updated", targetType: "screening-row", targetId: row.Id.ToString(), detail: $"Run: {run.Id}; status: {row.Status}", cancellationToken: token); return Ok(ToResponse(run));
     }
     [HttpPost("runs/{id:guid}/export")]

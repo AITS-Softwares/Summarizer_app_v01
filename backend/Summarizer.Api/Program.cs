@@ -68,6 +68,9 @@ builder.Services.AddScoped<AzureDocumentIntelligenceService>();
 builder.Services.AddScoped<DocumentTextExtractor>();
 builder.Services.AddScoped<ScreeningProcessorService>();
 builder.Services.AddScoped<VisionScreeningExtractor>();
+builder.Services.AddScoped<ScreeningRunExecutor>();
+builder.Services.AddSingleton<ScreeningRunQueue>();
+builder.Services.AddHostedService<ScreeningRunBackgroundService>();
 
 var dataProtectionPath = Path.GetFullPath(
     builder.Configuration["Storage:DataProtectionPath"] ?? "../storage/keys",

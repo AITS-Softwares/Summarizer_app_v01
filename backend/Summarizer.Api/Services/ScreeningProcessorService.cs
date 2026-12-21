@@ -64,15 +64,15 @@ public sealed class ScreeningProcessorService
                 var outputRowNumber = template.HeaderRowNumber + groupIndex * templateRows.Length + templatePosition + 1;
                 if (groupIndex > 0) sheet.Row(templateRow.RowNumber).CopyTo(sheet.Row(outputRowNumber));
                 if (!sourceRowsByTemplate.TryGetValue(templateRow.RowNumber, out var row)) continue;
-                var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(row.ExtractedFieldsJson) ?? [];
+                var savedFields = JsonSerializer.Deserialize<Dictionary<string, string>>(row.ExtractedFieldsJson) ?? [];
+                var fields = new Dictionary<string, string>(savedFields, StringComparer.OrdinalIgnoreCase);
                 foreach (var cell in sheet.Row(template.HeaderRowNumber).CellsUsed())
                 {
                     var header = cell.GetString().Trim();
                     if (header.Equals("Heading", StringComparison.OrdinalIgnoreCase)) continue;
                     var outputCell = sheet.Cell(outputRowNumber, cell.Address.ColumnNumber);
                     outputCell.Clear(XLClearOptions.Contents);
-                    if (header.Equals("Name*", StringComparison.OrdinalIgnoreCase) && fields.TryGetValue("Name*", out var name)) outputCell.Value = name;
-                    if (header.Equals("Entity Type*", StringComparison.OrdinalIgnoreCase) && fields.TryGetValue("Entity Type*", out var entityType)) outputCell.Value = entityType;
+                    if (fields.TryGetValue(header, out var value)) outputCell.Value = value;
                 }
             }
         }

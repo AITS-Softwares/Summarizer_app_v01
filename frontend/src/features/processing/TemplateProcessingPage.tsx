@@ -75,12 +75,20 @@ export function TemplateProcessingPage({ user, onNotice }: TemplateProcessingPag
     if (!activeTemplate || sourceFiles.length === 0) return
     try {
       setProcessingProgress(5); setProcessingStage('Preparing secure processing…'); setIsProcessing(true); setError(null)
-      const created = await api.createScreeningRun(activeTemplate.id, sourceFiles)
+      let current = await api.createScreeningRun(activeTemplate.id, sourceFiles)
+      setRun(current)
+      setRuns((runs) => [current, ...runs.filter((item) => item.id !== current.id)])
+      while (current.status === 'queued' || current.status === 'processing') {
+        setProcessingStage(current.processingMessage || 'Processing documents…')
+        await new Promise((resolve) => window.setTimeout(resolve, 2000))
+        current = await api.screeningRun(current.id)
+        setRun(current)
+        setRuns((runs) => [current, ...runs.filter((item) => item.id !== current.id)])
+      }
+      if (current.status === 'failed') throw new Error(current.processingMessage || 'Processing could not be completed.')
       setProcessingProgress(100); setProcessingStage('Processing complete')
-      setRun(created)
-      setRuns((current) => [created, ...current])
       setSourceFilter('all')
-      onNotice(`Processed ${created.sourceFiles.length} source file${created.sourceFiles.length === 1 ? '' : 's'} into ${created.rows.length} template rows.`)
+      onNotice(`Processed ${current.sourceFiles.length} source file${current.sourceFiles.length === 1 ? '' : 's'} into ${current.rows.length} template rows.`)
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not process the documents.') }
     finally { setIsProcessing(false); setProcessingStage(''); setProcessingProgress(0) }
   }
