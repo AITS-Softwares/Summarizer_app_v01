@@ -52,6 +52,8 @@ public sealed class ScreeningRunExecutor(
     AuditService audit,
     ILogger<ScreeningRunExecutor> logger)
 {
+    private static readonly TimeSpan MaximumRunDuration = TimeSpan.FromMinutes(5);
+
     public async Task ExecuteAsync(Guid runId, CancellationToken token)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -59,17 +61,25 @@ public sealed class ScreeningRunExecutor(
             .SingleOrDefaultAsync(item => item.Id == runId, token);
         if (run is null || run.Status is "completed" or "completed-with-ocr-warning") return;
 
+        using var runDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        runDeadline.CancelAfter(MaximumRunDuration);
+        var runToken = runDeadline.Token;
+
         try
         {
             run.Status = "processing"; run.ProcessingMessage = "Reading source documents…"; run.UpdatedAtUtc = DateTime.UtcNow;
-            await db.SaveChangesAsync(token);
+            await db.SaveChangesAsync(runToken);
 
             var sources = new List<ScreeningSource>();
             var scanned = new List<ScannedScreeningSource>();
             var pdfSources = new List<ScannedScreeningSource>();
-            foreach (var file in run.SourceFiles.OrderBy(item => item.SourceFileIndex))
+            var orderedFiles = run.SourceFiles.OrderBy(item => item.SourceFileIndex).ToArray();
+            foreach (var (file, position) in orderedFiles.Select((file, position) => (file, position)))
             {
-                var extraction = await textExtractor.ExtractAsync(file.StoragePath, file.OriginalName, token);
+                run.ProcessingMessage = $"Reading {file.OriginalName} ({position + 1} of {orderedFiles.Length})…";
+                run.UpdatedAtUtc = DateTime.UtcNow;
+                await db.SaveChangesAsync(runToken);
+                var extraction = await textExtractor.ExtractAsync(file.StoragePath, file.OriginalName, runToken);
                 file.ExtractionStatus = extraction.Status;
                 sources.Add(new ScreeningSource(file.SourceFileIndex, file.OriginalName, extraction.Text, extraction.Status));
                 if (Path.GetExtension(file.OriginalName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
@@ -88,36 +98,46 @@ public sealed class ScreeningRunExecutor(
                 message = JoinMessage(message, $"{source.Name}: extraction status is {source.Status}; this file was not fully processed.");
 
             run.ProcessingMessage = "Extracting template fields…"; run.UpdatedAtUtc = DateTime.UtcNow;
-            await db.SaveChangesAsync(token);
-            var settings = await db.ProviderSettings.SingleAsync(item => item.Id == 1, token);
+            await db.SaveChangesAsync(runToken);
+            var settings = await db.ProviderSettings.SingleAsync(item => item.Id == 1, runToken);
             var cachedPdfResults = new Dictionary<string, IReadOnlyCollection<SuggestedScreeningRow>>(StringComparer.OrdinalIgnoreCase);
 
             if (settings.ScreeningProviderMode == "azure")
             {
-                foreach (var source in pdfSources)
+                foreach (var (source, position) in pdfSources.Select((source, position) => (source, position)))
                 {
+                    run.ProcessingMessage = $"Extracting {source.Name} ({position + 1} of {pdfSources.Count})…";
+                    run.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
-                    var result = await azureDocumentIntelligenceService.ExtractScreeningAsync(source.StoragePath, source.Index, source.Name, templateRows, settings, token);
+                    var result = await azureDocumentIntelligenceService.ExtractScreeningAsync(source.StoragePath, source.Index, source.Name, templateRows, settings, runToken);
                     suggestions.AddRange(result.Suggestions);
                     if (result.ConfigurationMessage is null) cachedPdfResults[hash] = result.Suggestions; else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
             }
             else
             {
-                foreach (var source in sources.Where(source => pdfIndexes.Contains(source.Index) && source.Status == "ready"))
+                var readablePdfSources = sources.Where(source => pdfIndexes.Contains(source.Index) && source.Status == "ready").ToArray();
+                foreach (var (source, position) in readablePdfSources.Select((source, position) => (source, position)))
                 {
+                    run.ProcessingMessage = $"Extracting {source.Name} ({position + 1} of {readablePdfSources.Length})…";
+                    run.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
                     var imageSource = pdfSources.FirstOrDefault(item => item.Index == source.Index);
-                    var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, token, imageSource);
+                    var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, runToken, imageSource);
                     if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
-                foreach (var source in scanned)
+                foreach (var (source, position) in scanned.Select((source, position) => (source, position)))
                 {
+                    run.ProcessingMessage = $"Reading scanned pages in {source.Name} ({position + 1} of {scanned.Count})…";
+                    run.UpdatedAtUtc = DateTime.UtcNow;
+                    await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
-                    var result = await visionExtractor.ExtractAsync(templateRows, source, settings, token);
+                    var result = await visionExtractor.ExtractAsync(templateRows, source, settings, runToken);
                     if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
             }
@@ -128,11 +148,18 @@ public sealed class ScreeningRunExecutor(
             run.ProcessingMessage = message;
             run.Status = message is null ? "completed" : "completed-with-ocr-warning";
             run.UpdatedAtUtc = DateTime.UtcNow;
-            await db.SaveChangesAsync(token);
-            await audit.RecordAsync("screening.run.completed", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"{run.Rows.Count} rows in {stopwatch.ElapsedMilliseconds} ms", cancellationToken: token);
+            await db.SaveChangesAsync(runToken);
+            await audit.RecordAsync("screening.run.completed", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"{run.Rows.Count} rows in {stopwatch.ElapsedMilliseconds} ms", cancellationToken: runToken);
             logger.LogInformation("Background screening run {RunId} completed in {ElapsedMilliseconds} ms.", run.Id, stopwatch.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning("Screening run {RunId} exceeded the {MaximumMinutes}-minute safety limit", runId, MaximumRunDuration.TotalMinutes);
+            run.Status = "failed"; run.ProcessingMessage = $"Processing exceeded the {MaximumRunDuration.TotalMinutes:0}-minute safety limit and was stopped. Retry after checking the OCR provider; no partial workbook was saved."; run.UpdatedAtUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+            await audit.RecordAsync("screening.run.failed", "failed", "screening-run", runId.ToString(), "Processing safety limit exceeded", CancellationToken.None);
+        }
         catch (Exception exception)
         {
             logger.LogError(exception, "Screening run {RunId} failed", runId);

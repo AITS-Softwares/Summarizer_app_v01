@@ -8,13 +8,16 @@ using Summarizer.Api.Prompts;
 namespace Summarizer.Api.Services;
 
 public sealed record AiResult(string Content, bool RequiresConfiguration);
-public sealed record AiImage(string SourceName, int PageNumber, string MediaType, string Base64Data);
+public sealed record AiImage(string SourceName, int PageNumber, string MediaType, string Base64Data, bool LowDetail = false);
 
 public sealed class AiProviderService(
     IHttpClientFactory httpClientFactory,
     IDataProtectionProvider dataProtectionProvider,
     ILogger<AiProviderService> logger)
 {
+    // A provider that has not responded within this time is not useful to an interactive case workflow.
+    // The caller receives a clear OCR warning instead of waiting for HttpClient's ten-minute default.
+    private static readonly TimeSpan VisionRequestTimeout = TimeSpan.FromSeconds(90);
     private readonly IDataProtector _protector = dataProtectionProvider.CreateProtector("SummaryStudio.ApiKey.v1");
 
     public string ProtectApiKey(string apiKey) => _protector.Protect(apiKey);
@@ -123,20 +126,27 @@ public sealed class AiProviderService(
             return new AiResult(credentialMismatch, true);
         }
 
+        using var requestDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestDeadline.CancelAfter(VisionRequestTimeout);
         try
         {
             var stopwatch = Stopwatch.StartNew();
             var result = provider.Equals("local", StringComparison.OrdinalIgnoreCase)
-                ? await CallOllamaVisionAsync(settings, prompt, images, cancellationToken)
+                ? await CallOllamaVisionAsync(settings, prompt, images, requestDeadline.Token)
                 : IsAnthropic(settings)
-                    ? await CallAnthropicVisionAsync(settings, prompt, images, cancellationToken)
-                    : await CallOpenAiCompatibleVisionAsync(settings, prompt, images, cancellationToken);
+                    ? await CallAnthropicVisionAsync(settings, prompt, images, requestDeadline.Token)
+                    : await CallOpenAiCompatibleVisionAsync(settings, prompt, images, requestDeadline.Token);
             logger.LogInformation("AI vision extraction completed in {ElapsedMilliseconds} ms. Provider {Provider}; pages {PageCount}; prompt {PromptCharacters} characters; image payload {ImageBytes} bytes; response {ResponseCharacters} characters.", stopwatch.ElapsedMilliseconds, provider, images.Count, prompt.Length, images.Sum(image => image.Base64Data.Length * 3L / 4L), result.Content.Length);
             return result;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning("AI vision provider request timed out after {TimeoutSeconds} seconds for {Provider}", VisionRequestTimeout.TotalSeconds, provider);
+            return new AiResult($"The {provider} OCR request exceeded the {VisionRequestTimeout.TotalSeconds:0}-second safety limit. The run was stopped to avoid a long wait and excess cost; retry after checking the provider.", true);
         }
         catch (Exception exception)
         {
@@ -288,7 +298,9 @@ public sealed class AiProviderService(
             content.Add(new
             {
                 type = "image_url",
-                image_url = new { url = $"data:{image.MediaType};base64,{image.Base64Data}", detail = "high" }
+                // Boundary detection does not need expensive high-detail tiles. Field and stamp extraction
+                // still uses high detail, so this does not trade away the required small-print accuracy.
+                image_url = new { url = $"data:{image.MediaType};base64,{image.Base64Data}", detail = image.LowDetail ? "low" : "high" }
             });
         }
         var body = new

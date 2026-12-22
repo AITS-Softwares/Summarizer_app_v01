@@ -1,5 +1,6 @@
 import type {
   AnalysisResponse,
+  BuildInfo,
   AuditEvent,
   AuditRetentionPolicy,
   ConversationDetails,
@@ -139,6 +140,7 @@ export const api = {
       signal,
     }),
   settings: () => request<ProviderSettings>('/api/settings'),
+  buildInfo: () => request<BuildInfo>('/api/settings/build-info'),
   testSettings: () => request<ProviderTestResult>('/api/settings/test', { method: 'POST' }),
   testOcrSettings: () => request<ProviderTestResult>('/api/settings/test-ocr', { method: 'POST' }),
   updateSettings: (settings: ProviderSettings, apiKey: string, azureDocumentIntelligenceKey: string, clearApiKey = false, clearAzureDocumentIntelligenceKey = false) =>

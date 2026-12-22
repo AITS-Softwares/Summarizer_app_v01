@@ -74,6 +74,7 @@ public sealed record UpdateProviderSettingsRequest(
     string AzureDocumentIntelligenceModel,
     bool AzureUseAiFallback);
 public sealed record ProviderTestResponse(bool Success, string Message, string Provider, string Endpoint);
+public sealed record BuildInfoResponse(string BackendVersion, string ReleaseName, string Environment);
 public sealed record EntityMappingResponse(
     Guid Id,
     string Heading,

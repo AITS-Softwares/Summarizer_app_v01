@@ -110,6 +110,12 @@ export type ProviderTestResult = {
   endpoint: string
 }
 
+export type BuildInfo = {
+  backendVersion: string
+  releaseName: string
+  environment: string
+}
+
 export type HealthStatus = {
   status: string
   database: string

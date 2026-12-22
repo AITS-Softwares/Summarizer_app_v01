@@ -1,4 +1,4 @@
-import type { FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   ArrowLeft,
   Check,
@@ -11,7 +11,10 @@ import {
   Settings,
 } from 'lucide-react'
 import { apiProviderPresets, getApiModels, localModelPresets } from '../../config/providers'
-import type { ProviderMode, ProviderSettings, ProviderTestResult } from '../../types'
+import type { BuildInfo, ProviderMode, ProviderSettings, ProviderTestResult } from '../../types'
+import { api } from '../../services/api'
+
+const frontendVersion = '2026.12.22.3'
 
 type SettingsPageProps = {
   settings: ProviderSettings
@@ -44,6 +47,8 @@ export function SettingsPage({
   onTestOcr,
   onBack,
 }: SettingsPageProps) {
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null)
+  useEffect(() => { void api.buildInfo().then(setBuildInfo).catch(() => setBuildInfo(null)) }, [])
   const activeApiPreset = apiProviderPresets.find((preset) => preset.baseUrl === settings.apiBaseUrl)
   const apiModels = getApiModels(settings.apiBaseUrl)
   const looksLikeAnthropicKey =
@@ -59,6 +64,11 @@ export function SettingsPage({
             <div className="grid h-12 w-12 place-items-center rounded-2xl bg-[#f1ddb8] text-[#a86d1d]"><Settings size={21} /></div>
             <div><h2 className="text-xl font-bold">Processing configuration</h2><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Administrator-only connection, credential, and model settings. Credentials are encrypted before storage.</p></div>
           </div>
+          <section className="mb-7 rounded-xl border border-[#dce6d4] bg-[#f7fbf3] px-4 py-3 text-xs text-[#526544]">
+            <div className="font-bold text-[#38532d]">Live deployment verification</div>
+            <div className="mt-1 grid gap-1 sm:grid-cols-3"><span>Frontend: <strong>{frontendVersion}</strong></span><span>Backend: <strong>{buildInfo?.backendVersion ?? 'unavailable'}</strong></span><span>Release: <strong>{buildInfo ? `${buildInfo.releaseName} (${buildInfo.environment})` : 'could not verify'}</strong></span></div>
+            {buildInfo && buildInfo.backendVersion !== frontendVersion && <p className="mt-2 font-semibold text-[#9a4d42]">The frontend and backend versions do not match. Deploy both builds before testing.</p>}
+          </section>
           <section className="mb-7 border-b border-[#eee3d1] pb-6">
             <div><h3 className="text-base font-bold">Case Processing extraction</h3><p className="mt-1 text-xs leading-5 text-[#8f7d64]">Choose which service extracts the fixed headings from uploaded PDFs. Azure mode uses Azure Document Intelligence only; it does not call the hosted or local AI model.</p></div>
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">

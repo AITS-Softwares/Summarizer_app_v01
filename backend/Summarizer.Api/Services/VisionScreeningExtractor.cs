@@ -445,7 +445,7 @@ public sealed class VisionScreeningExtractor(
                     settings,
                     settings.ScreeningProviderMode,
                     BuildBolSplitPrompt(source.Name, pages.Count, pageNumbers),
-                    batch.Select(page => page.Image).ToArray(),
+                    batch.Select(page => page.Image with { LowDetail = true }).ToArray(),
                     cancellationToken);
                 if (result.RequiresConfiguration) return ([], result.Content);
                 var labels = ParseBolPageLabels(result.Content, pageNumbers);
@@ -642,7 +642,9 @@ public sealed class VisionScreeningExtractor(
             };
             startInfo.ArgumentList.Add("-jpeg");
             startInfo.ArgumentList.Add("-r");
-            startInfo.ArgumentList.Add("150");
+            // 120 DPI keeps ordinary printed fields readable while materially reducing image bytes,
+            // vision tokens, upload time, and provider latency versus the previous 150 DPI render.
+            startInfo.ArgumentList.Add("120");
             startInfo.ArgumentList.Add("-f");
             startInfo.ArgumentList.Add("1");
             startInfo.ArgumentList.Add("-l");

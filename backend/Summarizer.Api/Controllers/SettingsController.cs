@@ -20,6 +20,10 @@ public sealed class SettingsController(AppDbContext dbContext, AiProviderService
         return ToResponse(settings);
     }
 
+    [HttpGet("build-info")]
+    public BuildInfoResponse BuildInfo(IHostEnvironment environment) =>
+        new(Services.BuildInfo.Version, Services.BuildInfo.ReleaseName, environment.EnvironmentName);
+
     [HttpPut]
     public async Task<ActionResult<ProviderSettingsResponse>> Update(
         UpdateProviderSettingsRequest request,
