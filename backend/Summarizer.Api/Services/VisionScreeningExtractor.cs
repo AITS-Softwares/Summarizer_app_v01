@@ -17,7 +17,12 @@ public sealed class VisionScreeningExtractor(
     // Supports long multi-document PDFs such as 189-page case files while bounding image memory.
     private const int MaximumPages = 250;
     private const int MaximumImageBytes = 192 * 1024 * 1024;
-    private const int BolDetectionBatchSize = 6;
+    // Page-role classification only needs layout-level detail. Larger batches and two concurrent
+    // requests cut Claude round trips without changing the high-detail field extraction prompts.
+    private const int BolDetectionBatchSize = 12;
+    private const int BolDetectionRenderDpi = 72;
+    private const int FieldExtractionRenderDpi = 120;
+    private const int MaximumParallelClaudeRequests = 2;
     // One image set is attached to every batch. Twenty fields matches the Azure query-field batch size
     // and avoids re-sending the same scanned pages for an unnecessary fourth request on normal templates.
     private const int ExtractionFieldBatchSize = 20;
@@ -47,28 +52,36 @@ public sealed class VisionScreeningExtractor(
         ProviderSettings settings,
         CancellationToken cancellationToken)
     {
-        var pageResult = await ExtractPageImages([source], cancellationToken);
-        if (pageResult.ConfigurationMessage is not null)
-            return new VisionScreeningOutcome([], pageResult.ConfigurationMessage);
-        var pages = pageResult.Pages;
-        if (pages.Count == 0)
+        // First locate BOL boundaries using inexpensive 72-DPI page images. High-detail images
+        // are rendered only after the candidate BOL pages are known.
+        var detectionPageResult = await ExtractPageImages([source], cancellationToken, BolDetectionRenderDpi);
+        if (detectionPageResult.ConfigurationMessage is not null)
+            return new VisionScreeningOutcome([], detectionPageResult.ConfigurationMessage);
+        var detectionPages = detectionPageResult.Pages;
+        if (detectionPages.Count == 0)
         {
             return new VisionScreeningOutcome([], "The PDF renderer could not create page images. Install Poppler (pdftoppm) or configure Ocr:PdfToImageCommand, then process the document again.");
         }
-        if (pages.Count == 1)
+        if (detectionPages.Count == 1)
         {
-            var singlePageOutcome = await ExtractMultipleBolsFromPageAsync(templateRows, source, settings, pages[0], cancellationToken);
+            var singlePageResult = await ExtractPageImages([source], cancellationToken, FieldExtractionRenderDpi);
+            if (singlePageResult.ConfigurationMessage is not null) return new VisionScreeningOutcome([], singlePageResult.ConfigurationMessage);
+            var singlePages = singlePageResult.Pages;
+            var singlePageOutcome = await ExtractMultipleBolsFromPageAsync(templateRows, source, settings, singlePages[0], cancellationToken);
             if (singlePageOutcome.ConfigurationMessage is not null) return singlePageOutcome;
             var singlePageSharedRows = GetSharedRows(templateRows);
-            var singlePageShared = await ExtractSharedRowsFromImagesAsync(singlePageSharedRows, source.Name, settings, pages, cancellationToken);
+            var singlePageShared = await ExtractSharedRowsFromImagesAsync(singlePageSharedRows, source.Name, settings, singlePages, cancellationToken);
             if (singlePageShared.ConfigurationMessage is not null) return new VisionScreeningOutcome([], singlePageShared.ConfigurationMessage);
             var bolCount = singlePageOutcome.Suggestions.Select(row => row.BolIndex).Distinct().Count();
             return new VisionScreeningOutcome(ApplySharedRows(singlePageOutcome.Suggestions, singlePageSharedRows, singlePageShared.Values, source.Index, source.Name, bolCount), null);
         }
 
-        var split = await FindBolsAsync(source, settings, pages, cancellationToken);
+        var split = await FindBolsAsync(source, settings, detectionPages, cancellationToken);
         if (split.ConfigurationMessage is not null)
             return new VisionScreeningOutcome([], split.ConfigurationMessage);
+        var pageResult = await ExtractPageImages([source], cancellationToken, FieldExtractionRenderDpi);
+        if (pageResult.ConfigurationMessage is not null) return new VisionScreeningOutcome([], pageResult.ConfigurationMessage);
+        var pages = pageResult.Pages;
         var bols = split.Segments;
         var suggestions = new List<SuggestedScreeningRow>();
         var sharedRows = GetSharedRows(templateRows);
@@ -272,15 +285,23 @@ public sealed class VisionScreeningExtractor(
         }
 
         var fullDocumentRows = sharedRows.Where(row => IsFullDocumentSharedHeading(row.Heading)).ToArray();
-        foreach (var batch in pages.OrderBy(page => page.PageNumber).Chunk(BolDetectionBatchSize))
+        var fullDocumentBatches = pages.OrderBy(page => page.PageNumber).Chunk(BolDetectionBatchSize).ToArray();
+        foreach (var wave in fullDocumentBatches.Chunk(MaximumParallelClaudeRequests))
         {
             if (fullDocumentRows.Length == 0) break;
-            var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
-            var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
-                BuildSharedPrompt(fullDocumentRows, sourceName, pageNumbers),
-                batch.Select(page => page.Image).ToArray(), cancellationToken);
-            if (result.RequiresConfiguration) return (values, result.Content);
-            AddSharedValues(values, ParseValues(result.Content), fullDocumentRows, directorCandidates);
+            var waveResults = await Task.WhenAll(wave.Select(async batch =>
+            {
+                var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
+                var result = await aiProviderService.AnalyzeImagesAsync(settings, settings.ScreeningProviderMode,
+                    BuildSharedPrompt(fullDocumentRows, sourceName, pageNumbers),
+                    batch.Select(page => page.Image).ToArray(), cancellationToken);
+                return result;
+            }));
+            foreach (var result in waveResults)
+            {
+                if (result.RequiresConfiguration) return (values, result.Content);
+                AddSharedValues(values, ParseValues(result.Content), fullDocumentRows, directorCandidates);
+            }
         }
         AssignDirectorCandidates(values, sharedRows, directorCandidates);
         return (values, null);
@@ -438,20 +459,28 @@ public sealed class VisionScreeningExtractor(
         try
         {
             var pageRoles = new Dictionary<int, string>();
-            foreach (var batch in pages.Chunk(BolDetectionBatchSize))
+            var batches = pages.Chunk(BolDetectionBatchSize).ToArray();
+            foreach (var wave in batches.Chunk(MaximumParallelClaudeRequests))
             {
-                var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
-                var result = await aiProviderService.AnalyzeImagesAsync(
-                    settings,
-                    settings.ScreeningProviderMode,
-                    BuildBolSplitPrompt(source.Name, pages.Count, pageNumbers),
-                    batch.Select(page => page.Image with { LowDetail = true }).ToArray(),
-                    cancellationToken);
-                if (result.RequiresConfiguration) return ([], result.Content);
-                var labels = ParseBolPageLabels(result.Content, pageNumbers);
-                if (labels is null)
-                    return ([], $"The BOL boundaries in pages {pageNumbers[0]}–{pageNumbers[^1]} could not be identified reliably. No partial extraction was saved.");
-                foreach (var (pageNumber, role) in labels) pageRoles[pageNumber] = role;
+                var waveResults = await Task.WhenAll(wave.Select(async batch =>
+                {
+                    var pageNumbers = batch.Select(page => page.PageNumber).ToArray();
+                    var result = await aiProviderService.AnalyzeImagesAsync(
+                        settings,
+                        settings.ScreeningProviderMode,
+                        BuildBolSplitPrompt(source.Name, pages.Count, pageNumbers),
+                        batch.Select(page => page.Image with { LowDetail = true }).ToArray(),
+                        cancellationToken);
+                    return (pageNumbers, result);
+                }));
+                foreach (var (pageNumbers, result) in waveResults)
+                {
+                    if (result.RequiresConfiguration) return ([], result.Content);
+                    var labels = ParseBolPageLabels(result.Content, pageNumbers);
+                    if (labels is null)
+                        return ([], $"The BOL boundaries in pages {pageNumbers[0]}–{pageNumbers[^1]} could not be identified reliably. No partial extraction was saved.");
+                    foreach (var (pageNumber, role) in labels) pageRoles[pageNumber] = role;
+                }
             }
 
             var segments = GroupBolPages(pages.Select(page => page.PageNumber), pageRoles);
@@ -596,7 +625,7 @@ public sealed class VisionScreeningExtractor(
         }).ToArray();
     }
 
-    private async Task<(IReadOnlyList<PageImage> Pages, string? ConfigurationMessage)> ExtractPageImages(IReadOnlyCollection<ScannedScreeningSource> sources, CancellationToken cancellationToken)
+    private async Task<(IReadOnlyList<PageImage> Pages, string? ConfigurationMessage)> ExtractPageImages(IReadOnlyCollection<ScannedScreeningSource> sources, CancellationToken cancellationToken, int dpi = FieldExtractionRenderDpi)
     {
         var images = new List<PageImage>();
         var totalBytes = 0;
@@ -610,7 +639,7 @@ public sealed class VisionScreeningExtractor(
                     return ([], $"{source.Name} has {document.NumberOfPages} pages. Scanned BOL extraction currently supports up to {MaximumPages} pages per PDF.");
             }
 
-            var renderedPages = await RenderPdfPagesAsync(source, cancellationToken);
+            var renderedPages = await RenderPdfPagesAsync(source, cancellationToken, dpi);
             if (renderedPages.Count != pageCount || !renderedPages.Select(page => page.PageNumber).Order().SequenceEqual(Enumerable.Range(1, pageCount)))
                 return ([], $"{source.Name} could not be rendered completely. Install Poppler and retry; no partial result was saved.");
             foreach (var page in renderedPages)
@@ -624,7 +653,7 @@ public sealed class VisionScreeningExtractor(
         return (images, null);
     }
 
-    private async Task<IReadOnlyCollection<RenderedPdfPage>> RenderPdfPagesAsync(ScannedScreeningSource source, CancellationToken cancellationToken)
+    private async Task<IReadOnlyCollection<RenderedPdfPage>> RenderPdfPagesAsync(ScannedScreeningSource source, CancellationToken cancellationToken, int dpi)
     {
         var workingDirectory = Path.Combine(Path.GetTempPath(), $"summary-studio-ocr-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workingDirectory);
@@ -642,9 +671,7 @@ public sealed class VisionScreeningExtractor(
             };
             startInfo.ArgumentList.Add("-jpeg");
             startInfo.ArgumentList.Add("-r");
-            // 120 DPI keeps ordinary printed fields readable while materially reducing image bytes,
-            // vision tokens, upload time, and provider latency versus the previous 150 DPI render.
-            startInfo.ArgumentList.Add("120");
+            startInfo.ArgumentList.Add(dpi.ToString());
             startInfo.ArgumentList.Add("-f");
             startInfo.ArgumentList.Add("1");
             startInfo.ArgumentList.Add("-l");

@@ -14,7 +14,7 @@ import { apiProviderPresets, getApiModels, localModelPresets } from '../../confi
 import type { BuildInfo, ProviderMode, ProviderSettings, ProviderTestResult } from '../../types'
 import { api } from '../../services/api'
 
-const frontendVersion = '2026.12.22.3'
+const frontendVersion = '2026.12.22.4'
 
 type SettingsPageProps = {
   settings: ProviderSettings

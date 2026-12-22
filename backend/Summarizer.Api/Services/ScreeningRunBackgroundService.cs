@@ -49,6 +49,7 @@ public sealed class ScreeningRunExecutor(
     ScreeningProcessorService processor,
     VisionScreeningExtractor visionExtractor,
     AzureDocumentIntelligenceService azureDocumentIntelligenceService,
+    ScreeningExtractionCache extractionCache,
     AuditService audit,
     ILogger<ScreeningRunExecutor> logger)
 {
@@ -111,9 +112,11 @@ public sealed class ScreeningRunExecutor(
                     await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
+                    var persisted = await extractionCache.TryGetAsync(hash, run.Template.RowsJson, settings, runToken);
+                    if (persisted is not null) { suggestions.AddRange(persisted.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); run.ProcessingMessage = $"Using saved extraction for {source.Name}; no Claude request needed."; run.UpdatedAtUtc = DateTime.UtcNow; await db.SaveChangesAsync(runToken); continue; }
                     var result = await azureDocumentIntelligenceService.ExtractScreeningAsync(source.StoragePath, source.Index, source.Name, templateRows, settings, runToken);
                     suggestions.AddRange(result.Suggestions);
-                    if (result.ConfigurationMessage is null) cachedPdfResults[hash] = result.Suggestions; else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
+                    if (result.ConfigurationMessage is null) { cachedPdfResults[hash] = result.Suggestions; await extractionCache.StoreAsync(hash, run.Template.RowsJson, settings, result.Suggestions, runToken); } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
             }
             else
@@ -126,9 +129,11 @@ public sealed class ScreeningRunExecutor(
                     await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
+                    var persisted = await extractionCache.TryGetAsync(hash, run.Template.RowsJson, settings, runToken);
+                    if (persisted is not null) { suggestions.AddRange(persisted.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); run.ProcessingMessage = $"Using saved extraction for {source.Name}; no Claude request needed."; run.UpdatedAtUtc = DateTime.UtcNow; await db.SaveChangesAsync(runToken); continue; }
                     var imageSource = pdfSources.FirstOrDefault(item => item.Index == source.Index);
                     var result = await visionExtractor.ExtractTextAsync(templateRows, source, settings, runToken, imageSource);
-                    if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
+                    if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; await extractionCache.StoreAsync(hash, run.Template.RowsJson, settings, result.Suggestions, runToken); } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
                 foreach (var (source, position) in scanned.Select((source, position) => (source, position)))
                 {
@@ -137,8 +142,10 @@ public sealed class ScreeningRunExecutor(
                     await db.SaveChangesAsync(runToken);
                     var hash = run.SourceFiles.Single(item => item.SourceFileIndex == source.Index).Sha256;
                     if (cachedPdfResults.TryGetValue(hash, out var cached)) { suggestions.AddRange(cached.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); continue; }
+                    var persisted = await extractionCache.TryGetAsync(hash, run.Template.RowsJson, settings, runToken);
+                    if (persisted is not null) { suggestions.AddRange(persisted.Select(row => row with { SourceFileIndex = source.Index, SourceFileName = source.Name })); run.ProcessingMessage = $"Using saved extraction for {source.Name}; no Claude request needed."; run.UpdatedAtUtc = DateTime.UtcNow; await db.SaveChangesAsync(runToken); continue; }
                     var result = await visionExtractor.ExtractAsync(templateRows, source, settings, runToken);
-                    if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
+                    if (result.ConfigurationMessage is null) { suggestions.AddRange(result.Suggestions); cachedPdfResults[hash] = result.Suggestions; await extractionCache.StoreAsync(hash, run.Template.RowsJson, settings, result.Suggestions, runToken); } else message = JoinMessage(message, $"{source.Name}: {result.ConfigurationMessage}");
                 }
             }
 

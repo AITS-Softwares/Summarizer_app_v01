@@ -6,6 +6,6 @@ namespace Summarizer.Api.Services;
 /// </summary>
 public static class BuildInfo
 {
-    public const string Version = "2026.12.22.3";
-    public const string ReleaseName = "bounded-screening";
+    public const string Version = "2026.12.22.4";
+    public const string ReleaseName = "claude-fast-path";
 }
