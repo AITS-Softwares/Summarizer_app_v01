@@ -15,7 +15,7 @@ namespace Summarizer.Api.Controllers;
 [ApiController]
 [Route("api/screening")]
 [Authorize(Policy = "ProcessingAdministration")]
-public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor textExtractor, ScreeningProcessorService processor, VisionScreeningExtractor visionExtractor, AzureDocumentIntelligenceService azureDocumentIntelligenceService, IConfiguration config, IWebHostEnvironment environment, AuditService audit, ILogger<ScreeningController> logger, ScreeningRunQueue queue) : ControllerBase
+public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor textExtractor, ScreeningProcessorService processor, VisionScreeningExtractor visionExtractor, AzureDocumentIntelligenceService azureDocumentIntelligenceService, IConfiguration config, IWebHostEnvironment environment, AuditService audit, ILogger<ScreeningController> logger) : ControllerBase
 {
     [HttpGet("templates")]
     public async Task<IReadOnlyCollection<ScreeningTemplateResponse>> GetTemplates(CancellationToken token) =>
@@ -65,17 +65,6 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
                 if (extraction.Status == "ocr-required") scanned.Add(pdfSource);
             }
         }
-        // Persist and acknowledge the upload before any AI work. The hosted worker continues safely after this request ends.
-        run.SourceFilesJson = JsonSerializer.Serialize(sourceNames);
-        run.Status = "queued";
-        run.ProcessingMessage = "Queued for document processing…";
-        db.ScreeningRuns.Add(run);
-        await db.SaveChangesAsync(token);
-        await audit.RecordAsync("screening.run.queued", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"Template: {template.Name}; sources: {sourceNames.Count}", cancellationToken: token);
-        foreach (var source in run.SourceFiles) await audit.RecordAsync("screening.source.uploaded", targetType: "processing-source-file", targetId: source.Id.ToString(), detail: $"Run: {run.Id}; file: {source.OriginalName}; SHA-256: {source.Sha256}", cancellationToken: token);
-        await queue.EnqueueAsync(run.Id, token);
-        return Accepted(ToResponse(run));
-#pragma warning disable CS0162 // Legacy synchronous path retained temporarily for a safe rollback.
         var templateRows = ScreeningProcessorService.DeserializeRows(template.RowsJson);
         var pdfSourceIndexes = uploaded.Select((file, index) => (file, index))
             .Where(item => Path.GetExtension(item.file.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
@@ -141,14 +130,13 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
             }
         }
         run.SourceFilesJson = JsonSerializer.Serialize(sourceNames);
-        run.Rows = suggestions.Select(x => new ScreeningRow { TemplateRowNumber = x.TemplateRowNumber, SourceFileIndex = x.SourceFileIndex, BolIndex = x.BolIndex, Heading = x.Heading, EntityName = x.EntityName, EntityTypeCode = x.EntityTypeCode, ExtractedFieldsJson = JsonSerializer.Serialize(CreateFields(x.EntityName, x.EntityTypeCode)), SourceFileName = x.SourceFileName, SourcePageNumber = x.SourcePageNumber, Confidence = x.Confidence, Status = x.Status }).ToList();
+        run.Rows = suggestions.Select(x => new ScreeningRow { TemplateRowNumber = x.TemplateRowNumber, SourceFileIndex = x.SourceFileIndex, BolIndex = x.BolIndex, Heading = x.Heading, EntityName = x.EntityName, EntityTypeCode = x.EntityTypeCode, ExtractedFieldsJson = JsonSerializer.Serialize(CreateFields(x.EntityName, x.EntityTypeCode, x.Fields)), SourceFileName = x.SourceFileName, SourcePageNumber = x.SourcePageNumber, Confidence = x.Confidence, Status = x.Status }).ToList();
         run.ProcessingMessage = message; run.Status = message is null ? "completed" : "completed-with-ocr-warning";
         db.ScreeningRuns.Add(run); await db.SaveChangesAsync(token);
         await audit.RecordAsync("screening.run.created", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"Template: {template.Name}; sources: {sourceNames.Count}", cancellationToken: token);
         foreach (var source in run.SourceFiles) await audit.RecordAsync("screening.source.uploaded", targetType: "processing-source-file", targetId: source.Id.ToString(), detail: $"Run: {run.Id}; file: {source.OriginalName}; SHA-256: {source.Sha256}", cancellationToken: token);
         logger.LogInformation("Screening run {RunId} completed in {ElapsedMilliseconds} ms for {SourceCount} source file(s), producing {RowCount} row(s).", run.Id, runStopwatch.ElapsedMilliseconds, sourceNames.Count, run.Rows.Count);
         return Ok(ToResponse(run));
-#pragma warning restore CS0162
     }
 
     [HttpGet("runs")]
@@ -162,20 +150,6 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
     {
         var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).Include(x => x.SourceFiles).SingleOrDefaultAsync(x => x.Id == id, token);
         return run is null ? NotFound() : Ok(ToResponse(run));
-    }
-    [HttpPost("runs/{id:guid}/cancel")]
-    public async Task<ActionResult<ScreeningRunResponse>> CancelRun(Guid id, CancellationToken token)
-    {
-        var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).Include(x => x.SourceFiles).SingleOrDefaultAsync(x => x.Id == id, token);
-        if (run is null) return NotFound();
-        if (run.Status is not ("queued" or "processing")) return Ok(ToResponse(run));
-        run.Status = "cancelled";
-        run.ProcessingMessage = "Processing was cancelled by the user. No completed workbook was created.";
-        run.UpdatedAtUtc = DateTime.UtcNow;
-        await db.SaveChangesAsync(token);
-        queue.Cancel(id);
-        await audit.RecordAsync("screening.run.cancelled", "cancelled", "screening-run", id.ToString(), "User cancelled processing", token);
-        return Ok(ToResponse(run));
     }
     [HttpPatch("runs/{runId:guid}/rows/{rowId:guid}")]
     public async Task<ActionResult<ScreeningRunResponse>> UpdateRow(Guid runId, Guid rowId, UpdateScreeningRowRequest request, CancellationToken token)
@@ -208,7 +182,7 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
         var relocatedPath = Path.Combine(StoragePath("templates"), storedFileName);
         return System.IO.File.Exists(relocatedPath) ? relocatedPath : null;
     }
-    private static Dictionary<string, string> CreateFields(string? name, string? type) { var fields = new Dictionary<string, string>(); if (!string.IsNullOrWhiteSpace(name)) fields["Name*"] = name; if (!string.IsNullOrWhiteSpace(type)) fields["Entity Type*"] = type; return fields; }
+    private static Dictionary<string, string> CreateFields(string? name, string? type, IReadOnlyDictionary<string, string>? additional = null) { var fields = additional is null ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : new Dictionary<string, string>(additional, StringComparer.OrdinalIgnoreCase); if (!string.IsNullOrWhiteSpace(name)) fields["Name*"] = name; if (!string.IsNullOrWhiteSpace(type)) fields["Entity Type*"] = type; return fields; }
     private static ScreeningTemplateResponse ToResponse(ScreeningTemplate x) => new(x.Id, x.Name, x.Version, x.OriginalName, x.WorksheetName, ScreeningProcessorService.DeserializeRows(x.RowsJson).Count, x.IsActive, x.CreatedAtUtc);
         private static ScreeningRunResponse ToResponse(ScreeningRun x) => new(x.Id, x.TemplateId, x.Template.Name, x.Status, x.ProcessingMessage, x.SourceFiles.Count > 0 ? x.SourceFiles.OrderBy(s => s.SourceFileIndex).Select(s => s.OriginalName).ToArray() : JsonSerializer.Deserialize<List<string>>(x.SourceFilesJson) ?? [], x.CreatedAtUtc, x.CreatedByUserId, x.Rows.OrderBy(r => r.SourceFileIndex).ThenBy(r => r.BolIndex).ThenBy(r => r.TemplateRowNumber).Select(r => new ScreeningRowResponse(r.Id, r.TemplateRowNumber, r.SourceFileIndex, r.Heading, r.EntityName, r.EntityTypeCode, JsonSerializer.Deserialize<Dictionary<string, string>>(r.ExtractedFieldsJson) ?? [], r.SourceFileName, r.SourcePageNumber, r.Confidence, r.Status, r.BolIndex)).ToArray());
     private static async Task<string> HashAsync(string path, CancellationToken token) { await using var input = System.IO.File.OpenRead(path); return Convert.ToHexString(await SHA256.HashDataAsync(input, token)); }

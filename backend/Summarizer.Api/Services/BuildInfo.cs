@@ -6,6 +6,6 @@ namespace Summarizer.Api.Services;
 /// </summary>
 public static class BuildInfo
 {
-    public const string Version = "2026.12.22.5";
-    public const string ReleaseName = "claude-cancel-fast-shared";
+    public const string Version = "2026.12.22.7";
+    public const string ReleaseName = "direct-screening";
 }
