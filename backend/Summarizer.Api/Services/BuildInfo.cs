@@ -6,6 +6,6 @@ namespace Summarizer.Api.Services;
 /// </summary>
 public static class BuildInfo
 {
-    public const string Version = "2026.12.22.7";
-    public const string ReleaseName = "direct-screening";
+    public const string Version = "2026.12.22.8";
+    public const string ReleaseName = "consolidated-export";
 }

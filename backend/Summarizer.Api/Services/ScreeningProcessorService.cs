@@ -12,6 +12,11 @@ public sealed record SuggestedScreeningRow(int SourceFileIndex, string Heading, 
 
 public sealed class ScreeningProcessorService
 {
+    private static readonly HashSet<string> SharedExportHeadings = new(StringComparer.Ordinal)
+    {
+        "remittersname", "beneficiarysname", "director", "localinvoicebillto",
+        "nameoftheproprietorshipfirm", "nameofsignatoryca"
+    };
     public TemplateDefinition ReadTemplate(Stream stream)
     {
         using var workbook = new XLWorkbook(stream);
@@ -49,31 +54,31 @@ public sealed class ScreeningProcessorService
         var headingColumn = FindColumn(sheet, template.HeaderRowNumber, "heading");
 
         var templateRows = DeserializeRows(template.RowsJson).OrderBy(row => row.RowNumber).ToArray();
-        var bolGroups = rows
-            .GroupBy(row => new { row.SourceFileIndex, row.BolIndex })
-            .OrderBy(group => group.Key.SourceFileIndex)
-            .ThenBy(group => group.Key.BolIndex)
-            .ToArray();
-        for (var groupIndex = 0; groupIndex < bolGroups.Length; groupIndex++)
+        // The stored rows retain every BOL and heading for evidence. The client-facing workbook
+        // consolidates document-wide headings, while keeping BOL-specific rows in their original order.
+        // This happens only during export: no extraction request, prompt, timing, or model usage changes.
+        var consolidatedRows = ConsolidateForExport(rows);
+        var firstOutputRow = template.HeaderRowNumber + 1;
+        var sourceLastRow = templateRows.Length == 0 ? firstOutputRow : templateRows.Max(row => row.RowNumber);
+        var outputLastRow = firstOutputRow + Math.Max(consolidatedRows.Count, 1) - 1;
+        if (outputLastRow > sourceLastRow)
         {
-            var bolRows = bolGroups[groupIndex];
-            var sourceRowsByTemplate = bolRows.ToDictionary(row => row.TemplateRowNumber);
-            foreach (var templateRow in templateRows)
+            for (var rowNumber = sourceLastRow + 1; rowNumber <= outputLastRow; rowNumber++)
+                sheet.Row(sourceLastRow).CopyTo(sheet.Row(rowNumber));
+        }
+        for (var rowNumber = firstOutputRow; rowNumber <= Math.Max(sourceLastRow, outputLastRow); rowNumber++)
+            foreach (var cell in sheet.Row(rowNumber).CellsUsed())
+                cell.Clear(XLClearOptions.Contents);
+
+        for (var recordIndex = 0; recordIndex < consolidatedRows.Count; recordIndex++)
+        {
+            var (row, fields) = consolidatedRows[recordIndex];
+            var outputRowNumber = firstOutputRow + recordIndex;
+            foreach (var cell in sheet.Row(template.HeaderRowNumber).CellsUsed())
             {
-                var templatePosition = Array.IndexOf(templateRows, templateRow);
-                var outputRowNumber = template.HeaderRowNumber + groupIndex * templateRows.Length + templatePosition + 1;
-                if (groupIndex > 0) sheet.Row(templateRow.RowNumber).CopyTo(sheet.Row(outputRowNumber));
-                if (!sourceRowsByTemplate.TryGetValue(templateRow.RowNumber, out var row)) continue;
-                var savedFields = JsonSerializer.Deserialize<Dictionary<string, string>>(row.ExtractedFieldsJson) ?? [];
-                var fields = new Dictionary<string, string>(savedFields, StringComparer.OrdinalIgnoreCase);
-                foreach (var cell in sheet.Row(template.HeaderRowNumber).CellsUsed())
-                {
-                    var header = cell.GetString().Trim();
-                    if (header.Equals("Heading", StringComparison.OrdinalIgnoreCase)) continue;
-                    var outputCell = sheet.Cell(outputRowNumber, cell.Address.ColumnNumber);
-                    outputCell.Clear(XLClearOptions.Contents);
-                    if (fields.TryGetValue(header, out var value)) outputCell.Value = value;
-                }
+                var header = cell.GetString().Trim();
+                if (header.Equals("Heading", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fields.TryGetValue(header, out var value)) sheet.Cell(outputRowNumber, cell.Address.ColumnNumber).Value = value;
             }
         }
         if (headingColumn > 0) sheet.Column(headingColumn).Delete();
@@ -107,6 +112,39 @@ public sealed class ScreeningProcessorService
         workbook.SaveAs(outputPath);
         return outputPath;
     }
+
+    private static List<(ScreeningRow Row, Dictionary<string, string> Fields)> ConsolidateForExport(IReadOnlyCollection<ScreeningRow> rows)
+    {
+        var result = new List<(ScreeningRow, Dictionary<string, string>)>();
+        var seenSharedValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows.OrderBy(row => row.SourceFileIndex).ThenBy(row => row.BolIndex).ThenBy(row => row.TemplateRowNumber))
+        {
+            var name = row.EntityName?.Trim();
+            if (string.IsNullOrWhiteSpace(name) || IsExportPlaceholder(name)) continue;
+            var normalizedHeading = NormalizeHeader(row.Heading);
+            var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(row.ExtractedFieldsJson) ?? [];
+            fields = new Dictionary<string, string>(fields, StringComparer.OrdinalIgnoreCase);
+            fields["Name*"] = name;
+            if (!string.IsNullOrWhiteSpace(row.EntityTypeCode)) fields["Entity Type*"] = row.EntityTypeCode;
+
+            if (SharedExportHeadings.Contains(normalizedHeading))
+            {
+                var key = $"{normalizedHeading}|{NormalizeExportValue(name)}|{row.EntityTypeCode}";
+                if (!seenSharedValues.Add(key)) continue;
+            }
+            result.Add((row, fields));
+        }
+        return result;
+    }
+
+    private static bool IsExportPlaceholder(string value)
+    {
+        var normalized = NormalizeExportValue(value);
+        return normalized is "ASAGENT" or "CAPT"
+            || normalized.StartsWith("HANDWRITTENMARKONLY", StringComparison.Ordinal);
+    }
+
+    private static string NormalizeExportValue(string value) => new(value.Where(char.IsLetterOrDigit).Select(char.ToUpperInvariant).ToArray());
 
     public static IReadOnlyCollection<TemplateRowDefinition> DeserializeRows(string rowsJson) =>
         JsonSerializer.Deserialize<List<TemplateRowDefinition>>(rowsJson) ?? [];
