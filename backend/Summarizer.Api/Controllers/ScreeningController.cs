@@ -163,6 +163,20 @@ public sealed class ScreeningController(AppDbContext db, DocumentTextExtractor t
         var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).Include(x => x.SourceFiles).SingleOrDefaultAsync(x => x.Id == id, token);
         return run is null ? NotFound() : Ok(ToResponse(run));
     }
+    [HttpPost("runs/{id:guid}/cancel")]
+    public async Task<ActionResult<ScreeningRunResponse>> CancelRun(Guid id, CancellationToken token)
+    {
+        var run = await db.ScreeningRuns.Include(x => x.Template).Include(x => x.Rows).Include(x => x.SourceFiles).SingleOrDefaultAsync(x => x.Id == id, token);
+        if (run is null) return NotFound();
+        if (run.Status is not ("queued" or "processing")) return Ok(ToResponse(run));
+        run.Status = "cancelled";
+        run.ProcessingMessage = "Processing was cancelled by the user. No completed workbook was created.";
+        run.UpdatedAtUtc = DateTime.UtcNow;
+        await db.SaveChangesAsync(token);
+        queue.Cancel(id);
+        await audit.RecordAsync("screening.run.cancelled", "cancelled", "screening-run", id.ToString(), "User cancelled processing", token);
+        return Ok(ToResponse(run));
+    }
     [HttpPatch("runs/{runId:guid}/rows/{rowId:guid}")]
     public async Task<ActionResult<ScreeningRunResponse>> UpdateRow(Guid runId, Guid rowId, UpdateScreeningRowRequest request, CancellationToken token)
     {

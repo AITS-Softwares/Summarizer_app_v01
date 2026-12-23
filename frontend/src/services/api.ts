@@ -123,6 +123,7 @@ export const api = {
     return request<ScreeningRun>('/api/screening/runs', { method: 'POST', body })
   },
   screeningRun: (id: string) => request<ScreeningRun>(`/api/screening/runs/${id}`),
+  cancelScreeningRun: (id: string) => request<ScreeningRun>(`/api/screening/runs/${id}/cancel`, { method: 'POST' }),
   screeningRuns: () => request<ScreeningRun[]>('/api/screening/runs'),
   updateScreeningRow: (runId: string, rowId: string, entityName: string, entityTypeCode: string, status = 'reviewed') =>
     request<ScreeningRun>(`/api/screening/runs/${runId}/rows/${rowId}`, { method: 'PATCH', body: JSON.stringify({ entityName, entityTypeCode, status }) }),

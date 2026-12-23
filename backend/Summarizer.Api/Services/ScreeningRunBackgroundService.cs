@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Channels;
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Summarizer.Api.Data;
 using Summarizer.Api.Models;
@@ -11,8 +12,23 @@ namespace Summarizer.Api.Services;
 public sealed class ScreeningRunQueue
 {
     private readonly Channel<Guid> _items = Channel.CreateUnbounded<Guid>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeRuns = new();
     public ValueTask EnqueueAsync(Guid runId, CancellationToken cancellationToken = default) => _items.Writer.WriteAsync(runId, cancellationToken);
     internal IAsyncEnumerable<Guid> ReadAllAsync(CancellationToken cancellationToken) => _items.Reader.ReadAllAsync(cancellationToken);
+    internal CancellationTokenSource Start(Guid runId, CancellationToken stoppingToken)
+    {
+        var source = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        if (!_activeRuns.TryAdd(runId, source)) throw new InvalidOperationException($"Screening run {runId} is already active.");
+        return source;
+    }
+    internal void Complete(Guid runId, CancellationTokenSource source)
+    {
+        _activeRuns.TryRemove(new KeyValuePair<Guid, CancellationTokenSource>(runId, source));
+        source.Dispose();
+    }
+    public bool Cancel(Guid runId) => _activeRuns.TryGetValue(runId, out var source) && TryCancel(source);
+    public bool WasCancelled(Guid runId) => _activeRuns.TryGetValue(runId, out var source) && source.IsCancellationRequested;
+    private static bool TryCancel(CancellationTokenSource source) { try { source.Cancel(); return true; } catch (ObjectDisposedException) { return false; } }
 }
 
 /// <summary>Processes saved screening runs outside the browser request so long OCR jobs are not terminated by IIS request limits.</summary>
@@ -35,7 +51,9 @@ public sealed class ScreeningRunBackgroundService(IServiceScopeFactory scopeFact
             try
             {
                 using var scope = scopeFactory.CreateScope();
-                await scope.ServiceProvider.GetRequiredService<ScreeningRunExecutor>().ExecuteAsync(runId, stoppingToken);
+                var execution = queue.Start(runId, stoppingToken);
+                try { await scope.ServiceProvider.GetRequiredService<ScreeningRunExecutor>().ExecuteAsync(runId, execution.Token); }
+                finally { queue.Complete(runId, execution); }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception) { logger.LogError(exception, "Background screening run {RunId} failed unexpectedly", runId); }
@@ -50,6 +68,7 @@ public sealed class ScreeningRunExecutor(
     VisionScreeningExtractor visionExtractor,
     AzureDocumentIntelligenceService azureDocumentIntelligenceService,
     ScreeningExtractionCache extractionCache,
+    ScreeningRunQueue queue,
     AuditService audit,
     ILogger<ScreeningRunExecutor> logger)
 {
@@ -60,7 +79,7 @@ public sealed class ScreeningRunExecutor(
         var stopwatch = Stopwatch.StartNew();
         var run = await db.ScreeningRuns.Include(item => item.Template).Include(item => item.SourceFiles).Include(item => item.Rows)
             .SingleOrDefaultAsync(item => item.Id == runId, token);
-        if (run is null || run.Status is "completed" or "completed-with-ocr-warning") return;
+        if (run is null || run.Status is "completed" or "completed-with-ocr-warning" or "cancelled") return;
 
         using var runDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         runDeadline.CancelAfter(MaximumRunDuration);
@@ -158,6 +177,13 @@ public sealed class ScreeningRunExecutor(
             await db.SaveChangesAsync(runToken);
             await audit.RecordAsync("screening.run.completed", targetType: "screening-run", targetId: run.Id.ToString(), detail: $"{run.Rows.Count} rows in {stopwatch.ElapsedMilliseconds} ms", cancellationToken: runToken);
             logger.LogInformation("Background screening run {RunId} completed in {ElapsedMilliseconds} ms.", run.Id, stopwatch.ElapsedMilliseconds);
+        }
+        catch (OperationCanceledException) when (queue.WasCancelled(runId))
+        {
+            logger.LogInformation("Screening run {RunId} was cancelled by the user", runId);
+            run.Status = "cancelled"; run.ProcessingMessage = "Processing was cancelled by the user. No completed workbook was created."; run.UpdatedAtUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+            await audit.RecordAsync("screening.run.cancelled", "cancelled", "screening-run", runId.ToString(), "User cancelled processing", CancellationToken.None);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (OperationCanceledException)

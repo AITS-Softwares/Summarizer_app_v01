@@ -273,7 +273,11 @@ public sealed class VisionScreeningExtractor(
         var values = new Dictionary<int, VisionRowValue>();
         var directorCandidates = new List<VisionRowValue>();
         if (sharedRows.Count == 0) return (values, null);
-        var openingRows = sharedRows.Where(row => !IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        // Most client packs place remitter, proprietor and director details before the BOL
+        // (typically pages 1–6). Include every shared heading in this one high-detail call.
+        // We retain the full-document search below only for values still missing, so accuracy
+        // is preserved without always sending all 30–40 pages to Claude a second time.
+        var openingRows = sharedRows.ToArray();
         var openingPages = pages.Where(page => page.PageNumber <= SharedContextPageCount).ToArray();
         if (openingRows.Length > 0 && openingPages.Length > 0)
         {
@@ -284,7 +288,12 @@ public sealed class VisionScreeningExtractor(
             AddSharedValues(values, ParseValues(result.Content), openingRows, directorCandidates);
         }
 
-        var fullDocumentRows = sharedRows.Where(row => IsFullDocumentSharedHeading(row.Heading)).ToArray();
+        var requiredDirectorCount = sharedRows.Count(row => NormalizeHeading(row.Heading) == "DIRECTOR");
+        var fullDocumentRows = sharedRows.Where(row => IsFullDocumentSharedHeading(row.Heading)
+            && (NormalizeHeading(row.Heading) == "DIRECTOR"
+                ? directorCandidates.Count < requiredDirectorCount
+                : !values.ContainsKey(row.RowNumber)))
+            .ToArray();
         var fullDocumentBatches = pages.OrderBy(page => page.PageNumber).Chunk(BolDetectionBatchSize).ToArray();
         foreach (var wave in fullDocumentBatches.Chunk(MaximumParallelClaudeRequests))
         {
